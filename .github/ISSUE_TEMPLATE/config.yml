@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "🔒 セキュリティ脆弱性・シークレット漏洩の非公開報告"
+    url: "https://github.com/Kazuya0628/ai-trading-tool/blob/main/SECURITY.md"
+    about: "セキュリティ上の脆弱性や認証情報の漏洩疑いは、公開Issueを作成せずセキュリティポリシーの手順に従って非公開窓口へご報告ください。"
