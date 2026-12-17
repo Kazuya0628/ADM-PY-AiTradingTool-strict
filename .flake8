@@ -1,0 +1,21 @@
+[flake8]
+max-line-length = 127
+max-complexity = 10
+extend-ignore =
+    E,
+    W,
+    F401,
+    F403,
+    F541,
+    F841,
+    C901
+exclude =
+    .git,
+    __pycache__,
+    .github,
+    docs,
+    node_modules,
+    build,
+    dist,
+    .venv,
+    venv
