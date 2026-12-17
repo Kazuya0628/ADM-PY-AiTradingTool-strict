@@ -1,0 +1,1158 @@
+name: CI Quality Gate
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+    types: [ opened, synchronize, reopened, edited ]
+
+permissions:
+  contents: read
+
+env:
+  CI: 'true'
+  COVERAGE_MIN_THRESHOLD: '70'
+
+jobs:
+  build-and-test:
+    name: Build, Lint, and Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ------------------------------------------------------------------------
+      # 0-1. 必須ガバナンス資材・セクション境界・ORG_GOVERNANCE改ざん・CODEOWNERS検査 (#8, #15, #16, #17)
+      # ------------------------------------------------------------------------
+      - name: Verify Governance Files, Section Boundaries & CODEOWNERS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $requiredFiles = @(
+            "AGENTS.md",
+            "TECH_STACK.md",
+            "SECURITY.md",
+            "README.md",
+            "docs/ARCHITECTURE.md",
+            ".github/CODEOWNERS",
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            ".github/copilot-instructions.md"
+          )
+          foreach ($file in $requiredFiles) {
+            if (-not (Test-Path $file)) {
+              # Linux runner (case-sensitive) における大文字小文字の差異を許容
+              $parentDir = Split-Path $file -Parent
+              $leafName = Split-Path $file -Leaf
+              $ciMatch = if ($parentDir) {
+                Get-ChildItem -Path $parentDir -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq $leafName }
+              } else {
+                Get-ChildItem -Path . -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq $leafName }
+              }
+              if (-not $ciMatch) {
+                Write-Error "必須ガバナンス資材 '$file' が存在しません。"
+                exit 1
+              }
+            }
+          }
+
+          # 4大資材のセクション境界タグ単一性・順序検査 (#8)
+          $sectionFiles = @("AGENTS.md", "TECH_STACK.md", "README.md", "docs/ARCHITECTURE.md")
+          $orgStartPattern = '(?m)^<!-- SECTION:ORG_GOVERNANCE_START\b.*?-->$'
+          $orgEndPattern = '(?m)^<!-- SECTION:ORG_GOVERNANCE_END -->$'
+          $customStartPattern = '(?m)^<!-- SECTION:PROJECT_CUSTOM_START\b.*?-->$'
+          $customEndPattern = '(?m)^<!-- SECTION:PROJECT_CUSTOM_END -->$'
+
+          foreach ($file in $sectionFiles) {
+            $targetPath = $file
+            if (-not (Test-Path $targetPath)) {
+              $parentDir = Split-Path $file -Parent
+              $leafName = Split-Path $file -Leaf
+              $ciMatch = if ($parentDir) {
+                Get-ChildItem -Path $parentDir -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq $leafName }
+              } else {
+                Get-ChildItem -Path . -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq $leafName }
+              }
+              if ($ciMatch) {
+                $targetPath = $ciMatch[0].FullName
+              }
+            }
+            $raw = Get-Content $targetPath -Raw -Encoding utf8
+            $mOrgStart = [regex]::Matches($raw, $orgStartPattern)
+            $mOrgEnd = [regex]::Matches($raw, $orgEndPattern)
+            $mCustomStart = [regex]::Matches($raw, $customStartPattern)
+            $mCustomEnd = [regex]::Matches($raw, $customEndPattern)
+
+            if ($mOrgStart.Count -ne 1 -or $mOrgEnd.Count -ne 1 -or $mCustomStart.Count -ne 1 -or $mCustomEnd.Count -ne 1) {
+              Write-Error "セクション境界違反 ($file): ORG_GOVERNANCE および PROJECT_CUSTOM の START/END タグは各1回ずつ存在する必要があります (検出数: ORG_START=$($mOrgStart.Count), ORG_END=$($mOrgEnd.Count), CUSTOM_START=$($mCustomStart.Count), CUSTOM_END=$($mCustomEnd.Count))。"
+              exit 1
+            }
+
+            if (-not ($mOrgStart[0].Index -lt $mOrgEnd[0].Index -and $mOrgEnd[0].Index -lt $mCustomStart[0].Index -and $mCustomStart[0].Index -lt $mCustomEnd[0].Index)) {
+              Write-Error "セクション境界違反 ($file): セクション境界タグの出現順序が不正です。"
+              exit 1
+            }
+
+            # 一般開発PRにおける上段 ORG_GOVERNANCE 改ざん検知 (#16)
+            if ($env:GITHUB_EVENT_NAME -eq 'pull_request' -and $env:GITHUB_REPOSITORY -ne 'Kazuya0628/ADM-PS-OrgManagement-strict' -and $env:GITHUB_HEAD_REF -ne 'chore/sync-org-governance') {
+              $baseRef = "origin/$($env:GITHUB_BASE_REF)"
+              $baseRaw = git show "${baseRef}:${file}" 2>$null
+              if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrEmpty($baseRaw)) {
+                $baseText = ($baseRaw -join "`n") -replace "`r`n", "`n"
+                $headText = $raw -replace "`r`n", "`n"
+                $govBlockRegex = '(?ms)^<!-- SECTION:ORG_GOVERNANCE_START\b.*?^<!-- SECTION:ORG_GOVERNANCE_END -->'
+                $baseGov = [regex]::Match($baseText, $govBlockRegex).Value
+                $headGov = [regex]::Match($headText, $govBlockRegex).Value
+                if ($baseGov -and $headGov -and ($baseGov -ne $headGov)) {
+                  Write-Error "組織共通規程改ざん検知 ($file): 上段の ORG_GOVERNANCE セクションは直接編集が禁止されています。案件固有の記述は PROJECT_CUSTOM セクション内に記載してください。"
+                  exit 1
+                }
+              }
+            }
+          }
+
+          # CODEOWNERS 必須保護エントリ検査 (#15, #17, #20)
+          $codeownersRaw = Get-Content ".github/CODEOWNERS" -Raw -Encoding utf8
+          $requiredProtectedPaths = @(
+            "AGENTS.md",
+            "TECH_STACK.md",
+            "SECURITY.md",
+            ".npmrc",
+            ".nvmrc",
+            ".gitignore",
+            "package.json",
+            "package-lock.json",
+            "requirements.txt",
+            "pyproject.toml",
+            "PSScriptAnalyzerSettings.psd1",
+            ".github/CODEOWNERS",
+            ".github/workflows/",
+            ".github/copilot-instructions.md",
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            ".github/ISSUE_TEMPLATE/",
+            ".github/skills/"
+          )
+          foreach ($pathItem in $requiredProtectedPaths) {
+            $escaped = [regex]::Escape($pathItem)
+            if ($codeownersRaw -notmatch "(?m)^\s*$escaped\s+@Kazuya0628\b") {
+              Write-Error "CODEOWNERS 保護欠落: '$pathItem' が '@Kazuya0628' の保護対象として定義されていません。"
+              exit 1
+            }
+          }
+          Write-Host "Governance files, section boundaries, and CODEOWNERS verified successfully."
+
+      # ------------------------------------------------------------------------
+      # 0-2. 禁止ファイル・一時ファイル・文字コード（UTF-8 with BOM）・環境変数テンプレート検査 (#18, #22, #24)
+      # ------------------------------------------------------------------------
+      - name: Verify Forbidden Files, UTF-8 BOM & Environment Template
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $trackedFiles = @(git -c core.quotepath=false ls-files)
+
+          # 作業用一時ファイル・禁止拡張子・生成物の混入検査 (#18)
+          foreach ($f in $trackedFiles) {
+            if ($f -match '(^|/)(issue-body|pr-body)\.md$') {
+              Write-Error "作業用一時ファイル '$f' が残置されています。コミットから削除してください。"
+              exit 1
+            }
+            if ($f -match '(^|/)\.env(\.local|\.development|\.production|\.test)?$' -and $f -notmatch '\.env\.(example|sample|template)$') {
+              Write-Error "機密環境変数ファイル '$f' のコミットは絶対禁止です。"
+              exit 1
+            }
+            if ($f -match '\.(pfx|p12|pem|key|secret|keystore|jks)$') {
+              Write-Error "秘密鍵・証明書ファイル '$f' のコミットは絶対禁止です。"
+              exit 1
+            }
+            if ($f -match '(^|/)node_modules/') {
+              Write-Error "依存パッケージ実体 '$f' (node_modules) のコミットは禁止です。"
+              exit 1
+            }
+          }
+
+          # 本番 PowerShell スクリプトおよび CSV の UTF-8 with BOM (EF BB BF) バイナリ検査 (#24)
+          # ※ tests/ 配下および *.Tests.ps1 は CI / Pester (PowerShell 7+) 専用のため対象外
+          $bomTargetFiles = $trackedFiles | Where-Object {
+            $_ -match '\.(ps1|psm1|psd1|csv)$' -and
+            $_ -notmatch '(^|/)(tests|test)/' -and
+            $_ -notmatch '\.Tests\.ps1$' -and
+            (Test-Path -LiteralPath $_)
+          }
+          $bomErrors = @()
+          foreach ($f in $bomTargetFiles) {
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $f).Path)
+            if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
+              $bomErrors += $f
+            }
+          }
+          if ($bomErrors.Count -gt 0) {
+            Write-Host "::error::文字コード違反が $($bomErrors.Count) 件検出されました。以下のファイルは UTF-8 with BOM (EF BB BF) で保存する必要があります (ガイドライン第5項10号違反):"
+            foreach ($errFile in $bomErrors) {
+              Write-Host "  - $errFile"
+            }
+            Write-Host ""
+            Write-Host "[修復方法] ローカル環境の PowerShell で以下のコマンドを実行すると一括付与できます:"
+            Write-Host "  `$utf8Bom = New-Object System.Text.UTF8Encoding(`$true)"
+            Write-Host "  @('$($bomErrors -join "', '")') | ForEach-Object { [System.IO.File]::WriteAllText((Resolve-Path `$_).Path, [System.IO.File]::ReadAllText((Resolve-Path `$_).Path), `$utf8Bom) }"
+            Write-Error "文字コード違反: 合計 $($bomErrors.Count) 件のファイルが UTF-8 with BOM (EF BB BF) で保存されていません。"
+            exit 1
+          }
+
+          # 環境変数利用時の .env.example コミット必須検査 (#22)
+          $codeFiles = $trackedFiles | Where-Object {
+            $_ -match '\.(ps1|psm1|py|ts|tsx|js)$' -and
+            $_ -notmatch '(^|/)(tests|test)/' -and
+            $_ -notmatch '\.(test|spec|Tests)\.' -and
+            $_ -ne 'src/validate-governance.js' -and
+            (Test-Path -LiteralPath $_)
+          }
+          $usesCustomEnv = $false
+          foreach ($cf in $codeFiles) {
+            $content = Get-Content -LiteralPath $cf -Raw -Encoding utf8
+            if ([string]::IsNullOrEmpty($content)) { continue }
+            if ($content -match '(dotenv|load_dotenv|os\.environ\b|os\.getenv\s*\()') {
+              $usesCustomEnv = $true
+              break
+            }
+            $envMatches = [regex]::Matches($content, 'process\.env\.([A-Za-z0-9_]+)')
+            foreach ($m in $envMatches) {
+              $varName = $m.Groups[1].Value
+              if ($varName -notin @('NODE_ENV', 'CI', 'PATH', 'HOME', 'TZ', 'PORT') -and $varName -notmatch '^GITHUB_') {
+                $usesCustomEnv = $true
+                break
+              }
+            }
+          }
+          if ($usesCustomEnv) {
+            $hasEnvTemplate = (Test-Path ".env.example") -or (Test-Path ".env.sample") -or (Test-Path ".env.template") -or ($trackedFiles -match '(^|/)\.env\.(example|sample|template)$').Count -gt 0
+            if (-not $hasEnvTemplate) {
+              Write-Error "環境変数テンプレート欠落: コード内で環境変数を使用していますが、'.env.example'（または .env.sample / .env.template）がコミットされていません（ガイドライン6.1節）。"
+              exit 1
+            }
+          }
+          Write-Host "Forbidden files, UTF-8 BOM, and environment template checks passed."
+
+      # ------------------------------------------------------------------------
+      # 0-3. リポジトリ側シークレット検査 (#10)
+      # ------------------------------------------------------------------------
+      - name: Scan Repository for Hardcoded Secrets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $trackedFiles = @(git -c core.quotepath=false ls-files) | Where-Object {
+            $_ -notmatch '(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|\.(png|jpg|jpeg|gif|ico|pdf|zip|woff|woff2|ttf|eot))$' -and
+            $_ -ne 'src/validate-governance.js' -and
+            $_ -ne 'tests/validate-governance.test.js' -and
+            $_ -ne '.github/workflows/ci.yml' -and
+            (Test-Path -LiteralPath $_)
+          }
+
+          $secretPatterns = @(
+            @{ Name = "Private Key"; Regex = '-----BEGIN (RSA |OPENSSH |EC |DSA |PGP )?PRIVATE KEY-----' },
+            @{ Name = "GitHub PAT"; Regex = '\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b' },
+            @{ Name = "GitHub Fine-grained PAT"; Regex = '\bgithub_pat_[A-Za-z0-9_]{22,}\b' },
+            @{ Name = "AWS Access Key"; Regex = '\bAKIA[0-9A-Z]{16}\b' },
+            @{ Name = "Slack Token"; Regex = '\bxox[baprs]-[0-9]{10,}-[0-9A-Za-z\-]+\b' },
+            @{ Name = "Slack Webhook"; Regex = 'https://hooks\.slack\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{24,}' },
+            @{ Name = "Hardcoded Secret Assignment"; Regex = '(?i)\b(client_secret|api_key|apikey|secret_key|password|passwd)\s*[:=]\s*["''](?!(\$\{|process\.env|your_|example|placeholder|dummy|test|xxx|\*+|<))[A-Za-z0-9_\-\.~+/]{16,}["'']' }
+          )
+
+          foreach ($f in $trackedFiles) {
+            $content = Get-Content -LiteralPath $f -Raw -Encoding utf8
+            foreach ($p in $secretPatterns) {
+              if ($content -match $p.Regex) {
+                Write-Error "シークレット検出 ($($p.Name)): ファイル '$f' に機密情報またはハードコードされた認証情報が含まれている疑いがあります（SECURITY.md 4節違反）。"
+                exit 1
+              }
+            }
+          }
+          Write-Host "Secret scan completed with 0 leaks detected."
+
+      # ------------------------------------------------------------------------
+      # 0-4. エージェントスキル参照切れ・改変・欠落検査 (.github/skills) (#9)
+      # ------------------------------------------------------------------------
+      - name: Verify Agent Skills Integrity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path ".github/skills") {
+            $skillDirs = Get-ChildItem -Path ".github/skills" -Directory
+            if ($skillDirs.Count -eq 0) {
+              Write-Error "スキル構成違反: '.github/skills' ディレクトリが空です。"
+              exit 1
+            }
+            foreach ($dir in $skillDirs) {
+              $skillFile = Join-Path $dir.FullName "SKILL.md"
+              if (-not (Test-Path $skillFile)) {
+                Write-Error "スキル欠落: スキルフォルダー '$($dir.Name)' に 'SKILL.md' が存在しません。"
+                exit 1
+              }
+              $content = Get-Content $skillFile -Raw -Encoding utf8
+              if ($content -notmatch '(?ms)\A---\r?\n(.*?)\r?\n---') {
+                Write-Error "スキル定義違反 ($($dir.Name)/SKILL.md): 先頭に有効な YAML フロントマター (--- ... ---) が存在しません。"
+                exit 1
+              }
+              $frontmatter = $matches[1]
+              if ($frontmatter -notmatch '(?m)^name:\s*\S+' -or $frontmatter -notmatch '(?m)^description:\s*\S+') {
+                Write-Error "スキル定義違反 ($($dir.Name)/SKILL.md): フロントマターに 'name' または 'description' が定義されていません。"
+                exit 1
+              }
+
+              # Markdown リンクおよび references/ scripts/ パス参照の実在検査
+              $linkMatches = [regex]::Matches($content, '\[[^\]]+\]\((?!https?://|mailto:|#)([^)]+)\)')
+              foreach ($lm in $linkMatches) {
+                $relTarget = ($lm.Groups[1].Value -split '#')[0].Trim()
+                if (-not [string]::IsNullOrWhiteSpace($relTarget)) {
+                  $candidate1 = Join-Path $dir.FullName $relTarget
+                  $candidate2 = Join-Path (Get-Location).Path $relTarget
+                  if (-not (Test-Path $candidate1) -and -not (Test-Path $candidate2)) {
+                    Write-Error "スキル参照切れ ($($dir.Name)/SKILL.md): リンク先 '$relTarget' が存在しません。"
+                    exit 1
+                  }
+                }
+              }
+
+              $pathMatches = [regex]::Matches($content, '(?<![A-Za-z0-9_/\.\-])(references|scripts|examples|resources)/[A-Za-z0-9_\-\./]+\.[A-Za-z0-9]+')
+              foreach ($pm in $pathMatches) {
+                $relPath = $pm.Value
+                $candidate1 = Join-Path $dir.FullName $relPath
+                $candidate2 = Join-Path (Get-Location).Path $relPath
+                if (-not (Test-Path $candidate1) -and -not (Test-Path $candidate2)) {
+                  Write-Error "スキル参照切れ ($($dir.Name)/SKILL.md): 参照パス '$relPath' が存在しません。"
+                  exit 1
+                }
+              }
+            }
+            Write-Host "Verified $($skillDirs.Count) agent skill(s) in .github/skills."
+          } else {
+            Write-Host "No .github/skills directory present; skipped skill directory check."
+          }
+
+      # ------------------------------------------------------------------------
+      # 0-5. PRガバナンス・テスト同時更新・スキップ禁止・マニフェスト整合検査 (#11, #12, #20, #23)
+      # ------------------------------------------------------------------------
+      - name: Verify PR Governance, Test Co-Modification & Skip Prohibition
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $trackedFiles = @(git -c core.quotepath=false ls-files)
+
+          # テストスキップ（.skip / xit / -Skip / pytest.mark.skip）禁止検査 (#12)
+          $testFiles = $trackedFiles | Where-Object {
+            ($_ -match '(^|/)(tests|test)/' -or $_ -match '\.(test|spec|Tests)\.(js|ts|tsx|ps1|py)$' -or $_ -match '(^|/)test_.*\.py$') -and
+            (Test-Path -LiteralPath $_)
+          }
+          foreach ($tf in $testFiles) {
+            $tc = Get-Content -LiteralPath $tf -Raw -Encoding utf8
+            if ($tc -match '\b(it|test|describe)\.skip\s*\(' -or
+                $tc -match '\b(xit|xdescribe|xtest)\s*\(' -or
+                $tc -match '\b(It|Describe|Context)\b[^\r\n]*\s-Skip\b' -or
+                $tc -match '@pytest\.mark\.skip\b' -or
+                $tc -match '\bpytest\.skip\s*\(' -or
+                $tc -match '@unittest\.skip\b') {
+              Write-Error "テストスキップ禁止違反: テストファイル '$tf' にスキップ指定 (.skip / -Skip 等) が含まれています（AGENTS.md 5.6項違反）。"
+              exit 1
+            }
+          }
+
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request' -and $env:GITHUB_HEAD_REF -ne 'chore/sync-org-governance') {
+            # PR本文の Fixes #Issue番号 および AI作成PRの保証責任チェック検証 (#23)
+            if ($env:GITHUB_EVENT_PATH -and (Test-Path $env:GITHUB_EVENT_PATH)) {
+              $eventJson = Get-Content $env:GITHUB_EVENT_PATH -Raw -Encoding utf8 | ConvertFrom-Json
+              $prBody = [string]$eventJson.pull_request.body
+              if ($prBody -notmatch '(?i)\b(Fixes|Closes|Resolves)\s+#\d+') {
+                Write-Error "PRテンプレート違反: PR本文に関連Issue（'Fixes #<Issue番号>' または 'Closes #<Issue番号>'）が記載されていません（AGENTS.md 3.2 Step 4違反）。`n[リカバリー手順]`n1. gh issue create 等で対象Issueを起票します。`n2. 本PRの本文（Description）を編集し、概要欄に 'Fixes #<Issue番号>'（例: Fixes #12）を記載して保存してください。`n3. PR本文を保存すると本CIが自動で再実行されます（types: edited 対応済み）。"
+                exit 1
+              }
+              if ($prBody -notmatch '(?i)-\s*\[x\]\s*\*\*【AI作成PRの保証責任】\*\*') {
+                Write-Error "PR保証責任未チェック: PR本文の '【AI作成PRの保証責任】' チェックボックスが '[x]' になっていません（AGENTS.md 6.1節違反）。`n[リカバリー手順]`n1. 本PRの本文（Description）を編集し、'- [x] **【AI作成PRの保証責任】**' にチェックを入れて保存してください。`n2. PR本文を保存すると本CIが自動で再実行されます（types: edited 対応済み）。"
+                exit 1
+              }
+            }
+
+            $baseRef = "origin/$($env:GITHUB_BASE_REF)"
+            $changedFiles = @(git -c core.quotepath=false diff --name-only "$baseRef...HEAD")
+
+            # 実装コード変更時の単体テスト同時更新検査 (#11, #81)
+            $implChanged = @($changedFiles | Where-Object {
+              ($_ -match '\.(ps1|psm1|py|ts|tsx|js|jsx|mjs|cjs|cs|sh)$') -and
+              $_ -notmatch '(^|/)(tests|test)/' -and
+              $_ -notmatch '\.(test|spec|Tests)\.' -and
+              $_ -notmatch '(^|/)test_.*\.py$' -and
+              $_ -notmatch '(eslint|jest|vitest|webpack|vite|gulpfile|rollup|tsconfig|babel)\.config\.'
+            })
+            $testChanged = @($changedFiles | Where-Object {
+              $_ -match '(^|/)(tests|test)/' -or
+              $_ -match '\.(test|spec|Tests)\.(js|ts|tsx|ps1|py|cs)$' -or
+              $_ -match '(^|/)test_.*\.py$'
+            })
+            if ($implChanged.Count -gt 0 -and $testChanged.Count -eq 0) {
+              Write-Error "単体テスト同時作成義務違反: 実装コード ($($implChanged -join ', ')) が変更されていますが、同一PR内に単体テストの追加・更新がありません（ガイドライン 6.3節 / AGENTS.md 3.1・5.6項）。"
+              exit 1
+            }
+
+            # 依存マニフェスト変更時の TECH_STACK.md 同時更新検査 (#20)
+            $manifestChanged = @($changedFiles | Where-Object { $_ -in @('package.json', 'requirements.txt', 'pyproject.toml') })
+            if ($manifestChanged.Count -gt 0 -and ($changedFiles -notcontains 'TECH_STACK.md')) {
+              foreach ($mf in $manifestChanged) {
+                $diffText = (git diff "$baseRef...HEAD" -- $mf) -join "`n"
+                if ($mf -ne 'package.json' -or $diffText -match '"(dependencies|devDependencies|peerDependencies)"') {
+                  Write-Error "外部ライブラリ管理違反: 依存定義ファイル '$mf' が変更されていますが、同一PR内で 'TECH_STACK.md' が更新されていません（ガイドライン 6.2.3節 / AGENTS.md 5.8項）。"
+                  exit 1
+                }
+              }
+            }
+          }
+          Write-Host "PR governance, test co-modification, and skip prohibition checks passed."
+
+      # ------------------------------------------------------------------------
+      # 1. プロジェクト種別・言語の厳格判定 & Power Platform 検査 (#25)
+      # ------------------------------------------------------------------------
+      - name: Detect & Validate Project Type
+        id: detect
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Node.js パッケージの特定（ルート優先、ただし workspaces 定義時は実体サブフォルダーを優先）
+          $nodePkg = $null
+          if (Test-Path "package.json") {
+            $rootPkg = Get-Item "package.json"
+            $rootJson = Get-Content $rootPkg.FullName -Raw -Encoding utf8 -ErrorAction SilentlyContinue | ConvertFrom-Json -ErrorAction SilentlyContinue
+            if ($rootJson -and $rootJson.workspaces -and $rootJson.workspaces.Count -gt 0) {
+              $subPkgCandidate = Join-Path (Get-Location).Path (Join-Path $rootJson.workspaces[0] "package.json")
+              if (Test-Path $subPkgCandidate) {
+                $nodePkg = Get-Item $subPkgCandidate
+              }
+            }
+            if (-not $nodePkg) {
+              $nodePkg = $rootPkg
+            }
+          } else {
+            $nodePkg = Get-ChildItem -Filter "package.json" -Recurse -Depth 3 -Exclude node_modules, .git | Select-Object -First 1
+          }
+          $hasNode = $false
+          $nodeDir = "."
+          if ($nodePkg) {
+            $pkgJson = Get-Content $nodePkg.FullName -Raw -Encoding utf8 -ErrorAction SilentlyContinue | ConvertFrom-Json -ErrorAction SilentlyContinue
+            if ($pkgJson -and $pkgJson.scripts -and ($pkgJson.scripts.PSObject.Properties['build'] -or $pkgJson.scripts.PSObject.Properties['test'])) {
+              $hasNode = $true
+              $nodeDir = if ($nodePkg.DirectoryName -eq (Get-Location).Path) { "." } else {
+                Resolve-Path -Relative $nodePkg.DirectoryName
+              }
+            }
+          }
+
+          $pwshProdFiles = @(git -c core.quotepath=false ls-files --cached --others --exclude-standard "*.ps1" "*.psm1" "*.psd1" | Where-Object {
+            $_ -notmatch '(^|/)(node_modules|\.git|tests|test)/' -and $_ -ne 'build.ps1' -and $_ -ne 'PSScriptAnalyzerSettings.psd1'
+          })
+          $hasPwsh = if ($hasNode) {
+            (Test-Path "tests") -and (@(Get-ChildItem -Path tests -Recurse -Filter "*.Tests.ps1" -ErrorAction SilentlyContinue).Count -gt 0)
+          } else {
+            ($pwshProdFiles.Count -gt 0)
+          }
+          $hasPython = (Test-Path "requirements.txt") -or (Test-Path "pyproject.toml")
+          $hasPowerPlatform = (Test-Path "src/Solutions") -or (Test-Path "src/CanvasApps") -or ((Get-ChildItem -Recurse -Include *.cdsproj, solution.xml -Exclude node_modules, .git).Count -gt 0)
+
+          # フォールバック検出: 空リポジトリやファイル未配置の場合、リポジトリ名または .nvmrc / TECH_STACK から判定
+          if (-not $hasNode -and -not $hasPwsh -and -not $hasPython -and -not $hasPowerPlatform) {
+            $repoName = if ($env:GITHUB_REPOSITORY) { $env:GITHUB_REPOSITORY.Split('/')[-1] } else { (Split-Path (Get-Location).Path -Leaf) }
+            if ($repoName -match '(?i)-(?:SPFX|TS|JS)-' -or (Test-Path ".nvmrc") -or (Test-Path ".npmrc")) {
+              $hasNode = $true
+              $nodeDir = "."
+            } elseif ($repoName -match '(?i)-PS-') {
+              $hasPwsh = $true
+            } elseif ($repoName -match '(?i)-PY-') {
+              $hasPython = $true
+            } elseif ($repoName -match '(?i)-PA-') {
+              $hasPowerPlatform = $true
+            }
+          }
+
+          "has_node=$hasNode" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "node_dir=$nodeDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "has_pwsh=$hasPwsh" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "has_python=$hasPython" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "has_powerplatform=$hasPowerPlatform" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+          # 単一正本 TECH_STACK.md からプロジェクト採用バージョンを動的解決 (#4, #5)
+          $techStackText = Get-Content "TECH_STACK.md" -Raw -Encoding utf8
+          $pyVer = "3.12"
+          if (Test-Path ".python-version") {
+            $pyVer = (Get-Content ".python-version" -Raw -Encoding utf8).Trim()
+          } elseif ($techStackText -match '(?i)Python[^\r\n|]*\|[^\r\n]*?`?(3\.\d+(?:\.\d+)?)`?') {
+            $pyVer = $matches[1]
+          }
+
+          $flake8Ver = ""
+          $pytestVer = ""
+          $pytestCovVer = ""
+          if ($techStackText -match '(?i)flake8\s*/\s*pytest(?:\s*/\s*pytest-cov)?\s*\|\s*`?3\.\d+(?:\.\d+)?`?\s*/\s*`?(\d+\.\d+(?:\.\d+)?)`?\s*/\s*`?(\d+\.\d+(?:\.\d+)?)`?(?:\s*/\s*`?(\d+\.\d+(?:\.\d+)?)`?)?') {
+            $flake8Ver = $matches[1]
+            $pytestVer = $matches[2]
+            if ($matches[3]) { $pytestCovVer = $matches[3] }
+          } else {
+            if ($techStackText -match '(?i)\bflake8\b[^\r\n|]*\|\s*`?(\d+\.\d+(?:\.\d+)?)') { $flake8Ver = $matches[1] }
+            if ($techStackText -match '(?i)\bpytest\b[^\r\n|]*\|\s*`?(\d+\.\d+(?:\.\d+)?)') { $pytestVer = $matches[1] }
+            if ($techStackText -match '(?i)\bpytest-cov\b[^\r\n|]*\|\s*`?(\d+\.\d+(?:\.\d+)?)') { $pytestCovVer = $matches[1] }
+          }
+
+          $pssaVer = ""
+          $pesterVer = ""
+          if ($techStackText -match '(?i)PSScriptAnalyzer\s*/\s*Pester\s*\|\s*`?(\d+\.\d+(?:\.\d+)?)[^|/\r\n]*`?\s*/\s*`?(\d+\.\d+(?:\.\d+)?)') {
+            $pssaVer = $matches[1]
+            $pesterVer = $matches[2]
+          } else {
+            if ($techStackText -match '(?i)PSScriptAnalyzer[^\r\n|]*\|\s*`?(\d+\.\d+(?:\.\d+)?)') { $pssaVer = $matches[1] }
+            if ($techStackText -match '(?i)\bPester\b[^\r\n|]*\|\s*`?(\d+\.\d+(?:\.\d+)?)') { $pesterVer = $matches[1] }
+          }
+
+          "python_version=$pyVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "flake8_version=$flake8Ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "pytest_version=$pytestVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "pytest_cov_version=$pytestCovVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "pssa_version=$pssaVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "pester_version=$pesterVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+          Write-Host "Detected Project Stacks:"
+          Write-Host "  - Node.js / SPFx: $hasNode"
+          Write-Host "  - PowerShell:     $hasPwsh"
+          Write-Host "  - Python:         $hasPython"
+          Write-Host "  - Power Platform: $hasPowerPlatform"
+
+          if (-not $hasNode -and -not $hasPwsh -and -not $hasPython -and -not $hasPowerPlatform) {
+            Write-Error "プロジェクト構成エラー: 有効な技術スタック (Node.js / PowerShell / Python / Power Platform) が1つも検出されませんでした。"
+            exit 1
+          }
+
+          if ($hasPowerPlatform) {
+            $trackedZips = @(git ls-files "*.zip")
+            if ($trackedZips.Count -gt 0) {
+              Write-Error "Power Platform 構成違反: ソリューションZIP実体 ($($trackedZips -join ', ')) は直接Git管理せず、PAC CLIで展開したソースファイルを管理してください（TECH_STACK.md 5節）。"
+              exit 1
+            }
+            $xmlFiles = Get-ChildItem -Recurse -Include solution.xml, *.cdsproj -Exclude node_modules, .git
+            foreach ($xf in $xmlFiles) {
+              try {
+                $null = [xml](Get-Content $xf.FullName -Raw -Encoding utf8)
+              } catch {
+                Write-Error "Power Platform XML構文エラー ($($xf.FullName)): $($_.Exception.Message)"
+                exit 1
+              }
+            }
+            Write-Host "Power Platform XML syntax and unpacked structure verified."
+          }
+
+      # ------------------------------------------------------------------------
+      # 2. Node.js / TypeScript / JavaScript パイプライン (#1, #6, #7, #13, #19)
+      # ------------------------------------------------------------------------
+      - name: Verify Node.js Environment, .nvmrc & Scripts
+        if: steps.detect.outputs.has_node == 'True'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $nodeDir = "${{ steps.detect.outputs.node_dir }}"
+          if (-not $nodeDir) { $nodeDir = "." }
+          Push-Location $nodeDir
+          try {
+            $hasPkgLock = (Test-Path "package-lock.json") -or (Test-Path "../package-lock.json") -or (Test-Path "../../package-lock.json") -or ($env:GITHUB_WORKSPACE -and (Test-Path "$env:GITHUB_WORKSPACE/package-lock.json"))
+            if (-not $hasPkgLock) {
+              Write-Error "Node.js プロジェクトには再現性担保のため 'package-lock.json' が必須です（ガイドライン 6.2節）。"
+              exit 1
+            }
+
+            # .nvmrc の浮動指定（lts/* 等）遮断 (#19)
+            $nvmrcPath = if (Test-Path ".nvmrc") { ".nvmrc" } elseif (Test-Path "../.nvmrc") { "../.nvmrc" } elseif (Test-Path "../../.nvmrc") { "../../.nvmrc" } elseif ($env:GITHUB_WORKSPACE -and (Test-Path "$env:GITHUB_WORKSPACE/.nvmrc")) { "$env:GITHUB_WORKSPACE/.nvmrc" } else { $null }
+            if (-not $nvmrcPath) {
+              Write-Error "Node.js プロジェクトには '.nvmrc' が必須です（ガイドライン 6.2節）。"
+              exit 1
+            }
+            $nvmrcVal = (Get-Content $nvmrcPath -Raw -Encoding utf8).Trim()
+            if ($nvmrcVal -notmatch '^v?\d+(\.\d+\.\d+)?$') {
+              Write-Error ".nvmrc バージョン固定違反: '$nvmrcVal' は浮動指定または不正な形式です。動作確認済みの具体バージョン番号（例: '22' または '22.14.0'）を指定してください。"
+              exit 1
+            }
+
+            # package.json の build / lint / test 検証およびダミー echo 遮断 (#1, #13)
+            $commitMsg = git log -1 --pretty=%B
+            $isSync = ($commitMsg -match 'chore: 組織標準ガバナンス資材' -or $commitMsg -match 'chore/sync-org-governance' -or $env:GITHUB_HEAD_REF -eq 'chore/sync-org-governance')
+            if (-not $isSync) {
+              $pkg = Get-Content "package.json" -Raw -Encoding utf8 | ConvertFrom-Json
+              $isSpfx = ($pkg.dependencies -and $pkg.dependencies.PSObject.Properties.Name -match '^@microsoft/sp-') -or
+                        ($pkg.devDependencies -and $pkg.devDependencies.PSObject.Properties.Name -match '^@rushstack/heft') -or
+                        (Test-Path "config/config.json")
+
+              # 必須スクリプトの決定:
+              # - SPFx/Heft: build が必須 (build 内で heft test/package 等を実行)。lint/test はオプショナル
+              # - 一般Node/TS: test は必須。build / lint は定義されている場合にダミー検査を実施
+              $requiredScripts = if ($isSpfx) { @("build") } else { @("test") }
+
+              foreach ($reqScript in $requiredScripts) {
+                $cmd = $null
+                if ($pkg.scripts -and $pkg.scripts.PSObject.Properties[$reqScript]) {
+                  $cmd = [string]$pkg.scripts.$reqScript
+                }
+                if ([string]::IsNullOrWhiteSpace($cmd)) {
+                  Write-Error "package.json スクリプト欠落: 'scripts.$reqScript' が定義されていません（条件付きスキップは禁止されています）。"
+                  exit 1
+                }
+              }
+
+              # 定義されている全スクリプトに対するダミー遮断
+              if ($pkg.scripts) {
+                foreach ($prop in $pkg.scripts.PSObject.Properties) {
+                  $sName = $prop.Name
+                  $cmd = [string]$prop.Value
+                  if ($sName -in @("build", "lint", "test") -and -not [string]::IsNullOrWhiteSpace($cmd)) {
+                    if ($cmd -match '(?i)^\s*echo\b' -or $cmd -match '(?i)\bexit\s+0\b' -or $cmd -match '(?i)--passWithNoTests') {
+                      Write-Error "ダミースクリプト検出: 'scripts.$sName' ('$cmd') に echo ダミー、強制 exit 0、または --passWithNoTests が使用されています。"
+                      exit 1
+                    }
+                  }
+                }
+              }
+            }
+            Write-Host "Node.js .nvmrc ($nvmrcVal) and package.json scripts verified in $nodeDir."
+          } finally {
+            Pop-Location
+          }
+
+      - name: Setup Node.js
+        if: steps.detect.outputs.has_node == 'True'
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+          cache-dependency-path: '**/package-lock.json'
+
+      - name: Node.js 依存関係インストール
+        if: steps.detect.outputs.has_node == 'True'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $nodeDir = "${{ steps.detect.outputs.node_dir }}"
+          if (-not $nodeDir) { $nodeDir = "." }
+
+          # ルートに package-lock.json が存在する場合はルートで npm ci を実行（ワークスペース全体の依存関係解決）
+          if (Test-Path "package-lock.json") {
+            Write-Host "Installing dependencies from root package-lock.json..."
+            npm ci
+          } elseif ($nodeDir -ne "." -and (Test-Path "$nodeDir/package-lock.json")) {
+            Push-Location $nodeDir
+            try {
+              Write-Host "Installing dependencies from $nodeDir/package-lock.json..."
+              npm ci
+            } finally {
+              Pop-Location
+            }
+          } elseif (Test-Path "package.json") {
+            npm install --package-lock-only
+            npm ci
+          }
+
+          # ワークスペース配下に node_modules がない場合、ルートの node_modules へのシンボリックリンクを作成 (Heft等の探索対策)
+          if ($nodeDir -ne "." -and (Test-Path "node_modules") -and -not (Test-Path "$nodeDir/node_modules")) {
+            $rootModules = (Resolve-Path "node_modules").Path
+            $targetLink = Join-Path (Get-Location).Path "$nodeDir/node_modules"
+            New-Item -ItemType SymbolicLink -Path $targetLink -Target $rootModules -Force | Out-Null
+            Write-Host "Created symlink: $targetLink -> $rootModules"
+          }
+
+      - name: Node.js ビルドと型検証
+        if: steps.detect.outputs.has_node == 'True'
+        working-directory: ${{ steps.detect.outputs.node_dir }}
+        shell: pwsh
+        run: |
+          $pkg = Get-Content "package.json" -Raw -Encoding utf8 | ConvertFrom-Json
+          if ($pkg.scripts -and $pkg.scripts.PSObject.Properties['build']) {
+            npm run build
+          } else {
+            Write-Host "Notice: 'build' script not present in package.json; skipped."
+          }
+
+      - name: Node.js 静的コード解析
+        if: steps.detect.outputs.has_node == 'True'
+        working-directory: ${{ steps.detect.outputs.node_dir }}
+        shell: pwsh
+        run: |
+          $pkg = Get-Content "package.json" -Raw -Encoding utf8 | ConvertFrom-Json
+          if ($pkg.scripts -and $pkg.scripts.PSObject.Properties['lint']) {
+            npm run lint
+          } else {
+            Write-Host "Notice: 'lint' script not present in package.json; skipped."
+          }
+
+      - name: Node.js 単体テスト・ゼロテスト遮断・カバレッジ検証
+        if: steps.detect.outputs.has_node == 'True'
+        working-directory: ${{ steps.detect.outputs.node_dir }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $minCov = [double]$env:COVERAGE_MIN_THRESHOLD
+
+          $pkg = Get-Content "package.json" -Raw -Encoding utf8 | ConvertFrom-Json
+          if (-not ($pkg.scripts -and $pkg.scripts.PSObject.Properties['test'])) {
+            Write-Host "Notice: 'test' script is not separated from 'build' (e.g. Heft rig). Test execution verified via build step."
+            exit 0
+          }
+
+          function Get-NodeTestMetrics([string]$outputText) {
+            $totalTests = 0
+            $covPct = -1.0
+            $clean = [regex]::Replace($outputText, '\x1B\[[0-9;]*[a-zA-Z]', '')
+
+            # node:test 形式: "ℹ tests 12" または TAP "# tests 12"
+            if ($clean -match '(?m)(?:ℹ|#)\s+tests\s+(\d+)') {
+              $totalTests = [int]$matches[1]
+            }
+            # Jest / Vitest 形式: "Tests: ... 12 total" or "Tests  12 passed (12)"
+            elseif ($clean -match '(?i)Tests:\s+[^\r\n]*?(\d+)\s+total') {
+              $totalTests = [int]$matches[1]
+            }
+            elseif ($clean -match '(?i)Tests\s+(\d+)\s+passed') {
+              $totalTests = [int]$matches[1]
+            }
+
+            # カバレッジ抽出: "all files | 95.24" or "# all files | 95.24"
+            if ($clean -match '(?im)^\s*(?:(?:ℹ|#)\s+)?all files\s*\|\s*(\d+(?:\.\d+)?)') {
+              $covPct = [double]$matches[1]
+            }
+            elseif ($clean -match '(?im)^\s*All files\s*\|\s*(\d+(?:\.\d+)?)') {
+              $covPct = [double]$matches[1]
+            }
+            return @{ TotalTests = $totalTests; Coverage = $covPct }
+          }
+
+          $testOutput = & npm test 2>&1 | Out-String
+          Write-Host $testOutput
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Node.js 単体テストが失敗しました。"
+            exit 1
+          }
+
+          $metrics = Get-NodeTestMetrics -outputText $testOutput
+          if ($metrics.TotalTests -le 0) {
+            Write-Error "ゼロテスト検出 (Node.js): 実行された単体テストが 0 件です。単体テストを実装してください（ガイドライン 6.3節）。"
+            exit 1
+          }
+          $commitMsg = git log -1 --pretty=%B
+          $isSync = ($commitMsg -match 'chore: 組織標準ガバナンス資材' -or $commitMsg -match 'chore/sync-org-governance' -or $env:GITHUB_HEAD_REF -eq 'chore/sync-org-governance')
+
+          # 変更差分の判定（PR時またはpush時）
+          $implChanged = @()
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            $baseRef = "origin/$($env:GITHUB_BASE_REF)"
+            $implChanged = @(git diff --name-only "$baseRef...HEAD" -- src/ scripts/ *.js *.ts *.tsx 2>$null | Where-Object {
+              $_ -notmatch '(^|/)(tests|test)/' -and $_ -notmatch '\.(test|spec|Tests)\.'
+            })
+          } else {
+            $parents = @(git rev-list --parents -n 1 HEAD | Select-Object -First 1).Split(' ')
+            $diffTarget = if ($parents.Count -gt 2) { "HEAD^1...HEAD" } else { "HEAD~1...HEAD" }
+            $implChanged = @(git -c core.quotepath=false diff --name-only $diffTarget -- src/ scripts/ *.js *.ts *.tsx 2>$null | Where-Object {
+              $_ -notmatch '(^|/)(tests|test)/' -and $_ -notmatch '\.(test|spec|Tests)\.'
+            })
+          }
+
+          if ($metrics.Coverage -lt 0) {
+            if ($isSync -or $implChanged.Count -eq 0) {
+              Write-Host "Notice: Coverage output not detected during governance sync or non-impl commit. Verification passed with $($metrics.TotalTests) test(s)."
+            } else {
+              Write-Error "カバレッジ未出力 (Node.js): テスト実行結果からカバレッジを検出できませんでした。カバレッジ出力を有効にしてください。"
+              exit 1
+            }
+          }
+
+          # PR時の main ブランチ対比カバレッジ低下（デグレ）検出 (#7)
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            $baseWorktree = Join-Path ([System.IO.Path]::GetTempPath()) "base-node-cov-$([guid]::NewGuid().ToString('N'))"
+            try {
+              git worktree add --detach $baseWorktree $baseRef 2>$null
+              if ($LASTEXITCODE -eq 0 -and (Test-Path (Join-Path $baseWorktree "package.json"))) {
+                Push-Location $baseWorktree
+                & npm ci --silent 2>$null
+                $baseOut = & npm test 2>&1 | Out-String
+                Pop-Location
+                $baseMetrics = Get-NodeTestMetrics -outputText $baseOut
+                if ($baseMetrics.Coverage -ge 0 -and $metrics.Coverage -lt $baseMetrics.Coverage) {
+                  Write-Error "カバレッジ低下検出 (Node.js): ベースブランチ ($($baseMetrics.Coverage)%) から現在のPR ($($metrics.Coverage)%) でカバレッジが低下しています。"
+                  exit 1
+                }
+              }
+            } finally {
+              if ((Get-Location).Path -eq $baseWorktree) { Pop-Location }
+              git worktree remove --force $baseWorktree 2>$null
+            }
+
+            if ($metrics.Coverage -ge 0 -and $metrics.Coverage -lt $minCov) {
+              if ($implChanged.Count -gt 0 -and -not $isSync) {
+                Write-Error "カバレッジ基準未達 (Node.js): カバレッジ $($metrics.Coverage)% が最低基準 ($minCov%) を下回っています。"
+                exit 1
+              } else {
+                Write-Host "Notice: Pre-existing coverage ($($metrics.Coverage)%) is below target ($minCov%), but no implementation code was changed in this PR."
+              }
+            }
+          } else {
+            # push イベント時 (PRマージ後または直接push)
+            if ($metrics.Coverage -ge 0 -and $metrics.Coverage -lt $minCov) {
+              if ($implChanged.Count -gt 0 -and -not $isSync) {
+                Write-Error "カバレッジ基準未達 (Node.js): カバレッジ $($metrics.Coverage)% が最低基準 ($minCov%) を下回っています。"
+                exit 1
+              } else {
+                Write-Host "Notice: Pre-existing coverage ($($metrics.Coverage)%) is below target ($minCov%), but no implementation code was changed in this commit/merge."
+              }
+            }
+          }
+          Write-Host "Node.js tests ($($metrics.TotalTests) passed) and coverage ($($metrics.Coverage)%) verified."
+
+      # ------------------------------------------------------------------------
+      # 3. PowerShell パイプライン（TECH_STACK.md 準拠版導入・tests必須・ゼロテスト遮断・カバレッジ検証） (#2, #5, #6, #7)
+      # ------------------------------------------------------------------------
+      - name: Setup PowerShell Modules (from TECH_STACK.md)
+        if: steps.detect.outputs.has_pwsh == 'True'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-PSRepository -Name 'PSGallery' -InstallationPolicy Trusted
+          $pssaVer = "${{ steps.detect.outputs.pssa_version }}"
+          $pesterVer = "${{ steps.detect.outputs.pester_version }}"
+
+          function Install-ModuleWithRetry {
+            param([string]$Name, [string]$RequiredVersion, [string]$MinimumVersion, [switch]$SkipPublisherCheck)
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                $params = @{
+                  Name        = $Name
+                  Force       = $true
+                  Scope       = 'CurrentUser'
+                  ErrorAction = 'Stop'
+                }
+                if ($RequiredVersion) { $params['RequiredVersion'] = $RequiredVersion }
+                elseif ($MinimumVersion) { $params['MinimumVersion'] = $MinimumVersion }
+                if ($SkipPublisherCheck) { $params['SkipPublisherCheck'] = $true }
+                Install-Module @params
+                return
+              } catch {
+                if ($attempt -ge 3) { throw }
+                Write-Warning "PSGallery install failed for $Name on attempt $attempt : $($_.Exception.Message). Retrying in 5s..."
+                Start-Sleep -Seconds 5
+              }
+            }
+          }
+
+          if ($pssaVer -match '^\d+\.\d+\.\d+$') {
+            if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer | Where-Object { $_.Version -eq $pssaVer })) {
+              Install-ModuleWithRetry -Name PSScriptAnalyzer -RequiredVersion $pssaVer
+            }
+          } elseif ($pssaVer -match '^\d+\.\d+$') {
+            if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer | Where-Object { $_.Version -ge [version]"$pssaVer.0" })) {
+              Install-ModuleWithRetry -Name PSScriptAnalyzer -MinimumVersion "$pssaVer.0"
+            }
+          }
+
+          if ($pesterVer -match '^\d+\.\d+\.\d+$') {
+            if (-not (Get-Module -ListAvailable -Name Pester | Where-Object { $_.Version -eq $pesterVer })) {
+              Install-ModuleWithRetry -Name Pester -RequiredVersion $pesterVer -SkipPublisherCheck
+            }
+          } elseif ($pesterVer -match '^\d+\.\d+$') {
+            if (-not (Get-Module -ListAvailable -Name Pester | Where-Object { $_.Version -ge [version]"$pesterVer.0" })) {
+              Install-ModuleWithRetry -Name Pester -MinimumVersion "$pesterVer.0" -SkipPublisherCheck
+            }
+          }
+          Write-Host "PowerShell modules prepared based on TECH_STACK.md (PSScriptAnalyzer: $pssaVer, Pester: $pesterVer)."
+
+      - name: PowerShell 静的コード解析
+        if: steps.detect.outputs.has_pwsh == 'True'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pssaVer = "${{ steps.detect.outputs.pssa_version }}"
+          if ($pssaVer -match '^\d+\.\d+\.\d+$') {
+            Import-Module PSScriptAnalyzer -RequiredVersion $pssaVer -Force
+          } else {
+            Import-Module PSScriptAnalyzer -Force
+          }
+
+          # git ls-files により .gitignore (node_modules 等) を尊重して一瞬で対象スクリプトを取得
+          $psFiles = @(git -c core.quotepath=false ls-files --cached --others --exclude-standard "*.ps1" "*.psm1" "*.psd1" | Where-Object {
+            $_ -notmatch '(^|/)node_modules/'
+          })
+
+          if ($psFiles.Count -eq 0) {
+            Write-Host "Notice: No PowerShell script files found to analyze."
+          } else {
+            $rules = @()
+            foreach ($f in $psFiles) {
+              $fullPath = (Resolve-Path -LiteralPath $f).Path
+              $params = @{
+                Path     = $fullPath
+                Severity = @('Error', 'Warning')
+              }
+              if (Test-Path './PSScriptAnalyzerSettings.psd1') {
+                $params['Settings'] = './PSScriptAnalyzerSettings.psd1'
+              }
+              $rules += Invoke-ScriptAnalyzer @params
+            }
+            if ($rules) {
+              $rules | Format-Table -AutoSize
+              Write-Error "PSScriptAnalyzer がエラーまたは警告を検出しました。"
+              exit 1
+            }
+          }
+
+      - name: PowerShell 単体テスト・ゼロテスト遮断・カバレッジ検証
+        if: steps.detect.outputs.has_pwsh == 'True'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pesterVer = "${{ steps.detect.outputs.pester_version }}"
+          if ($pesterVer -match '^\d+\.\d+\.\d+$') {
+            Import-Module Pester -RequiredVersion $pesterVer -Force
+          } else {
+            Import-Module Pester -MinimumVersion 5.0.0 -Force
+          }
+          $minCov = [double]$env:COVERAGE_MIN_THRESHOLD
+
+          if (-not (Test-Path "tests")) {
+            Write-Error "単体テスト欠落 (PowerShell): 'tests/' ディレクトリが存在しません（ガイドライン 6.3節違反）。"
+            exit 1
+          }
+          $testFiles = @(Get-ChildItem -Path ./tests -Recurse -Filter "*.Tests.ps1")
+          if ($testFiles.Count -eq 0) {
+            Write-Error "単体テスト欠落 (PowerShell): 'tests/' 配下に '*.Tests.ps1' ファイルが1つも存在しません。"
+            exit 1
+          }
+
+          function Invoke-PwshTestSuite([string]$workDir) {
+            Push-Location $workDir
+            try {
+              $prodFiles = @(git -c core.quotepath=false ls-files --cached --others --exclude-standard "*.ps1" "*.psm1" | Where-Object {
+                $_ -notmatch '(^|/)(tests|test|node_modules|\.git)/' -and $_ -ne 'build.ps1'
+              } | ForEach-Object { (Resolve-Path -LiteralPath $_).Path })
+
+              $config = New-PesterConfiguration
+              $config.Run.Path = './tests'
+              $config.Run.PassThru = $true
+              $config.Output.Verbosity = 'Detailed'
+              if ($prodFiles.Count -gt 0) {
+                $config.CodeCoverage.Enabled = $true
+                $config.CodeCoverage.Path = $prodFiles
+              }
+              return Invoke-Pester -Configuration $config
+            } finally {
+              Pop-Location
+            }
+          }
+
+          $result = Invoke-PwshTestSuite -workDir (Get-Location).Path
+          if ($null -eq $result -or $result.TotalCount -le 0) {
+            Write-Error "ゼロテスト検出 (PowerShell): 実行された Pester 単体テストが 0 件です。"
+            exit 1
+          }
+          if ($result.SkippedCount -gt 0) {
+            Write-Error "テストスキップ禁止違反 (PowerShell): $($result.SkippedCount) 件のテストがスキップされています。"
+            exit 1
+          }
+          if ($result.FailedCount -gt 0) {
+            Write-Error "Pester 単体テストが $($result.FailedCount) 件失敗しました。"
+            exit 1
+          }
+
+          $covPct = [double]$result.CodeCoverage.CoveragePercent
+          $commitMsg = git log -1 --pretty=%B
+          $isSync = ($commitMsg -match 'chore: 組織標準ガバナンス資材' -or $commitMsg -match 'chore/sync-org-governance' -or $env:GITHUB_HEAD_REF -eq 'chore/sync-org-governance')
+
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            $baseRef = "origin/$($env:GITHUB_BASE_REF)"
+            $implChanged = @(git -c core.quotepath=false diff --name-only "$baseRef...HEAD" -- src/ scripts/ *.ps1 *.psm1 2>$null | Where-Object {
+              $_ -notmatch '(^|/)(tests|test)/' -and $_ -notmatch '\.(test|spec|Tests)\.' -and $_ -ne 'build.ps1'
+            })
+            $baseWorktree = Join-Path ([System.IO.Path]::GetTempPath()) "base-pwsh-cov-$([guid]::NewGuid().ToString('N'))"
+            try {
+              git worktree add --detach $baseWorktree $baseRef 2>$null
+              if ($LASTEXITCODE -eq 0 -and (Test-Path (Join-Path $baseWorktree "tests"))) {
+                $baseRes = Invoke-PwshTestSuite -workDir $baseWorktree
+                if ($null -ne $baseRes -and $baseRes.TotalCount -gt 0) {
+                  $baseCov = [double]$baseRes.CodeCoverage.CoveragePercent
+                  if ($covPct -lt $baseCov) {
+                    Write-Error "カバレッジ低下検出 (PowerShell): ベースブランチ ($([math]::Round($baseCov, 2))%) から現在のPR ($([math]::Round($covPct, 2))%) でカバレッジが低下しています。"
+                    exit 1
+                  }
+                }
+              }
+            } finally {
+              git worktree remove --force $baseWorktree 2>$null
+            }
+
+            if ($covPct -lt $minCov) {
+              if ($implChanged.Count -gt 0 -and -not $isSync) {
+                Write-Error "カバレッジ基準未達 (PowerShell): カバレッジ $([math]::Round($covPct, 2))% が最低基準 ($minCov%) を下回っています。"
+                exit 1
+              } else {
+                Write-Host "Notice: Pre-existing coverage ($([math]::Round($covPct, 2))%) is below target ($minCov%), but no implementation code was changed in this PR."
+              }
+            }
+          } else {
+            # push イベント時 (PRマージ後または直接push)
+            $parents = @(git rev-list --parents -n 1 HEAD | Select-Object -First 1).Split(' ')
+            $diffTarget = if ($parents.Count -gt 2) { "HEAD^1...HEAD" } else { "HEAD~1...HEAD" }
+            $implChanged = @(git -c core.quotepath=false diff --name-only $diffTarget -- src/ scripts/ *.ps1 *.psm1 2>$null | Where-Object {
+              $_ -notmatch '(^|/)(tests|test)/' -and $_ -notmatch '\.(test|spec|Tests)\.' -and $_ -ne 'build.ps1'
+            })
+
+            if ($covPct -lt $minCov) {
+              if ($implChanged.Count -gt 0 -and -not $isSync) {
+                Write-Error "カバレッジ基準未達 (PowerShell): カバレッジ $([math]::Round($covPct, 2))% が最低基準 ($minCov%) を下回っています。"
+                exit 1
+              } else {
+                Write-Host "Notice: Pre-existing coverage ($([math]::Round($covPct, 2))%) is below target ($minCov%), but no implementation code was changed in this commit/merge."
+              }
+            }
+          }
+          Write-Host "PowerShell tests ($($result.PassedCount) passed) and coverage ($([math]::Round($covPct, 2))%) verified."
+
+      # ------------------------------------------------------------------------
+      # 4. Python パイプライン（TECH_STACK.md 準拠版導入・警告無視オプション撤廃・tests必須・カバレッジ検証） (#3, #4, #6, #7, #14, #21)
+      # ------------------------------------------------------------------------
+      - name: Setup Python (from TECH_STACK.md)
+        if: steps.detect.outputs.has_python == 'True'
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ steps.detect.outputs.python_version }}
+
+      - name: Verify Python Dependency Manifest & Install Tools from TECH_STACK.md
+        if: steps.detect.outputs.has_python == 'True'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path "requirements.txt") -and -not (Test-Path "pyproject.toml")) {
+            Write-Error "Python 依存定義欠落: 'requirements.txt' または 'pyproject.toml' が存在しません（ガイドライン 6.1・6.2節）。"
+            exit 1
+          }
+          python -m pip install --upgrade pip
+          if (Test-Path "requirements.txt") {
+            pip install -r requirements.txt
+          } elseif (Test-Path "pyproject.toml") {
+            pip install -e .
+          }
+
+          # requirements.txt 等で未導入の場合のみ、TECH_STACK.md に記載されたバージョンで検査ツールを導入
+          $flake8Ver = "${{ steps.detect.outputs.flake8_version }}"
+          $pytestVer = "${{ steps.detect.outputs.pytest_version }}"
+          $pytestCovVer = "${{ steps.detect.outputs.pytest_cov_version }}"
+
+          $flake8Pkg = if ($flake8Ver) { "flake8==$flake8Ver" } else { "flake8" }
+          $pytestPkg = if ($pytestVer) { "pytest==$pytestVer" } else { "pytest" }
+          $pytestCovPkg = if ($pytestCovVer) { "pytest-cov==$pytestCovVer" } else { "pytest-cov" }
+
+          & python -c "import flake8" 2>$null
+          if ($LASTEXITCODE -ne 0) { pip install $flake8Pkg }
+          & python -c "import pytest" 2>$null
+          if ($LASTEXITCODE -ne 0) { pip install $pytestPkg }
+          & python -c "import pytest_cov" 2>$null
+          if ($LASTEXITCODE -ne 0) { pip install $pytestCovPkg }
+
+      - name: Python 静的コード解析
+        if: steps.detect.outputs.has_python == 'True'
+        run: |
+          flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+          flake8 . --count --max-complexity=10 --max-line-length=127 --statistics
+
+      - name: Python 単体テスト・ゼロテスト遮断・カバレッジ検証
+        if: steps.detect.outputs.has_python == 'True'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $minCov = [double]$env:COVERAGE_MIN_THRESHOLD
+
+          $hasNode = "${{ steps.detect.outputs.has_node }}" -eq 'True'
+          if (-not (Test-Path "tests")) {
+            if ($hasNode) {
+              Write-Host "Notice: 'tests/' directory does not contain Python tests (Node.js test suite is primary). Skipping Python pytest."
+              exit 0
+            }
+            Write-Error "単体テスト欠落 (Python): 'tests/' ディレクトリが存在しません（ガイドライン 6.3節違反）。"
+            exit 1
+          }
+          $pyTestFiles = @(Get-ChildItem -Path ./tests -Recurse -Include "test_*.py", "*_test.py" -ErrorAction SilentlyContinue)
+          if ($pyTestFiles.Count -eq 0) {
+            if ($hasNode) {
+              Write-Host "Notice: Python unit tests not present in tests/ (Node.js test suite is primary). Skipping Python pytest."
+              exit 0
+            }
+            Write-Error "単体テスト欠落 (Python): 'tests/' 配下にテストファイル (test_*.py / *_test.py) が1つも存在しません。"
+            exit 1
+          }
+
+          $env:PYTHONPATH = "."
+          & python -m pytest --cov=. --cov-report=term-missing --cov-report=json:coverage.json
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Python pytest が失敗しました (終了コード: $LASTEXITCODE)。テスト失敗またはテスト件数 0 件です。"
+            exit 1
+          }
+          if (-not (Test-Path "coverage.json")) {
+            Write-Error "Python カバレッジレポート (coverage.json) が生成されませんでした。"
+            exit 1
+          }
+          $covData = Get-Content "coverage.json" -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+          $covPct = [double]$covData.totals.percent_covered
+          Remove-Item "coverage.json" -Force -ErrorAction SilentlyContinue
+          $commitMsg = git log -1 --pretty=%B
+          $isSync = ($commitMsg -match 'chore: 組織標準ガバナンス資材' -or $commitMsg -match 'chore/sync-org-governance' -or $env:GITHUB_HEAD_REF -eq 'chore/sync-org-governance')
+
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            $baseRef = "origin/$($env:GITHUB_BASE_REF)"
+            $implChanged = @(git diff --name-only "$baseRef...HEAD" -- src/ *.py 2>$null | Where-Object {
+              $_ -notmatch '(^|/)(tests|test)/' -and $_ -notmatch 'test_.*\.py$'
+            })
+            $baseWorktree = Join-Path ([System.IO.Path]::GetTempPath()) "base-py-cov-$([guid]::NewGuid().ToString('N'))"
+            try {
+              git worktree add --detach $baseWorktree $baseRef 2>$null
+              if ($LASTEXITCODE -eq 0 -and (Test-Path (Join-Path $baseWorktree "tests"))) {
+                Push-Location $baseWorktree
+                $env:PYTHONPATH = "."
+                & python -m pytest --cov=. --cov-report=json:base-coverage.json 2>$null
+                if ($LASTEXITCODE -eq 0 -and (Test-Path "base-coverage.json")) {
+                  $baseCovData = Get-Content "base-coverage.json" -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+                  $baseCovPct = [double]$baseCovData.totals.percent_covered
+                  if ($covPct -lt $baseCovPct) {
+                    Pop-Location
+                    Write-Error "カバレッジ低下検出 (Python): ベースブランチ ($([math]::Round($baseCovPct, 2))%) から現在のPR ($([math]::Round($covPct, 2))%) でカバレッジが低下しています。"
+                    exit 1
+                  }
+                }
+                Pop-Location
+              }
+            } finally {
+              if ((Get-Location).Path -eq $baseWorktree) { Pop-Location }
+              git worktree remove --force $baseWorktree 2>$null
+            }
+
+            if ($covPct -lt $minCov) {
+              if ($implChanged.Count -gt 0 -and -not $isSync) {
+                Write-Error "カバレッジ基準未達 (Python): カバレッジ $([math]::Round($covPct, 2))% が最低基準 ($minCov%) を下回っています。"
+                exit 1
+              } else {
+                Write-Host "Notice: Pre-existing coverage ($([math]::Round($covPct, 2))%) is below target ($minCov%), but no implementation code was changed in this PR."
+              }
+            }
+          } else {
+            # push イベント時 (PRマージ後または直接push)
+            $parents = @(git rev-list --parents -n 1 HEAD | Select-Object -First 1).Split(' ')
+            $diffTarget = if ($parents.Count -gt 2) { "HEAD^1...HEAD" } else { "HEAD~1...HEAD" }
+            $implChanged = @(git -c core.quotepath=false diff --name-only $diffTarget -- src/ *.py 2>$null | Where-Object {
+              $_ -notmatch '(^|/)(tests|test)/' -and $_ -notmatch 'test_.*\.py$'
+            })
+
+            if ($covPct -lt $minCov) {
+              if ($implChanged.Count -gt 0 -and -not $isSync) {
+                Write-Error "カバレッジ基準未達 (Python): カバレッジ $([math]::Round($covPct, 2))% が最低基準 ($minCov%) を下回っています。"
+                exit 1
+              } else {
+                Write-Host "Notice: Pre-existing coverage ($([math]::Round($covPct, 2))%) is below target ($minCov%), but no implementation code was changed in this commit/merge."
+              }
+            }
+          }
+          Write-Host "Python tests and coverage ($([math]::Round($covPct, 2))%) verified."
