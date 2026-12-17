@@ -907,7 +907,7 @@ def index() -> str:
 @app.route("/api/data")
 def api_data() -> Any:
     """API endpoint returning all dashboard data."""
-    global config, broker, tech_analyzer, _cache, _cache_time
+    global _cache, _cache_time
 
     if not broker or not config:
         return jsonify({"error": "Not initialized"}), 500
