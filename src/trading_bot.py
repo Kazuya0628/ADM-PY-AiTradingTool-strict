@@ -390,11 +390,11 @@ class TradingBot:
             self._send_daily_summary(yesterday)
         self.state.last_summary_date = today
 
-    def _send_daily_summary(self, date: str) -> None:
+    def _send_daily_summary(self, summary_date: str) -> None:
         """Send daily P&L summary via LINE notification."""
         try:
             history = self.position_store.get_trade_history(limit=100)
-            day_trades = [t for t in history if (t.get("closed_at") or "").startswith(date)]
+            day_trades = [t for t in history if (t.get("closed_at") or "").startswith(summary_date)]
             daily_pnl = sum(t.get("pnl") or 0 for t in day_trades)
             wins = [t for t in day_trades if (t.get("pnl") or 0) > 0]
             losses = [t for t in day_trades if (t.get("pnl") or 0) < 0]
@@ -404,7 +404,7 @@ class TradingBot:
             emoji = "✅" if daily_pnl >= 0 else "❌"
 
             lines = [
-                f"{emoji} デイリーサマリー ({date})",
+                f"{emoji} デイリーサマリー ({summary_date})",
                 f"損益: {pnl_sign}¥{daily_pnl:,.0f}",
                 f"取引数: {len(day_trades)}件 (勝: {len(wins)} / 負: {len(losses)})",
                 f"勝率: {win_rate:.0f}%",
