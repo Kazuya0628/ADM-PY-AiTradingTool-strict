@@ -24,6 +24,7 @@ Standard library only.
 from __future__ import annotations
 
 import json
+import math
 import os
 import signal
 import threading
@@ -40,6 +41,92 @@ from src.strategies.supervisor_judgment import (Judgment, JudgmentFeed,
 
 JST = timezone(timedelta(hours=9))
 PIP = 0.01  # USD/JPY 1 pip = 0.01 yen
+CHART_POLL_SEC = 60  # H1 candle fetch throttle for the dashboard chart
+CHART_CANDLES_FETCH = 200
+CHART_CANDLES_SHOWN = 100
+
+
+# -- chart technicals (pure python; no pandas in the engine path) ----------
+def _sma(values: list[float], window: int) -> float | None:
+    if len(values) < window:
+        return None
+    return sum(values[-window:]) / window
+
+
+def _rsi14(closes: list[float]) -> float | None:
+    """Wilder RSI(14); None until 15 closes. Flat series -> 50."""
+    if len(closes) < 15:
+        return None
+    gains, losses = [], []
+    for prev, cur in zip(closes, closes[1:]):
+        delta = cur - prev
+        gains.append(max(delta, 0.0))
+        losses.append(max(-delta, 0.0))
+    avg_gain = sum(gains[:14]) / 14
+    avg_loss = sum(losses[:14]) / 14
+    for gain, loss in zip(gains[14:], losses[14:]):
+        avg_gain = (avg_gain * 13 + gain) / 14
+        avg_loss = (avg_loss * 13 + loss) / 14
+    if avg_loss == 0:
+        return 100.0 if avg_gain > 0 else 50.0
+    return 100 - 100 / (1 + avg_gain / avg_loss)
+
+
+def _bollinger(closes: list[float], window: int = 20,
+               k: float = 2.0) -> tuple[float | None, float | None]:
+    """Bollinger bands with sample std (matches the pandas chart side)."""
+    if len(closes) < window:
+        return None, None
+    sample = closes[-window:]
+    mean = sum(sample) / window
+    variance = sum((v - mean) ** 2 for v in sample) / (window - 1)
+    std = math.sqrt(variance)
+    return mean + k * std, mean - k * std
+
+
+def _round3(value: float | None) -> float | None:
+    return round(value, 3) if value is not None else None
+
+
+def compute_chart(candles: list[dict], now: datetime) -> dict:
+    """Dashboard chart payload from Saxo H1 candles (oldest first)."""
+    clean = []
+    for row in candles or []:
+        try:
+            o, h, low, c = (float(row["open"]), float(row["high"]),
+                            float(row["low"]), float(row["close"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        clean.append({"t": row.get("time"), "o": round(o, 3),
+                      "h": round(h, 3), "l": round(low, 3),
+                      "c": round(c, 3)})
+    closes = [row["c"] for row in clean]
+    bb_upper, bb_lower = _bollinger(closes)
+    last24 = clean[-24:]
+    rsi = _rsi14(closes)
+    return {
+        "timeframe": "H1",
+        "updated_at": now.isoformat(),
+        "candles": clean[-CHART_CANDLES_SHOWN:],
+        "indicators": {
+            "sma20": _round3(_sma(closes, 20)),
+            "sma50": _round3(_sma(closes, 50)),
+            "sma200": _round3(_sma(closes, 200)),
+            "rsi14": round(rsi, 1) if rsi is not None else None,
+            "bb_upper": _round3(bb_upper),
+            "bb_lower": _round3(bb_lower),
+            "high_24h": max((r["h"] for r in last24), default=None),
+            "low_24h": min((r["l"] for r in last24), default=None),
+        },
+    }
+
+
+def _empty_chart() -> dict:
+    return {"timeframe": "H1", "updated_at": None, "candles": [],
+            "indicators": {"sma20": None, "sma50": None, "sma200": None,
+                           "rsi14": None, "bb_upper": None,
+                           "bb_lower": None, "high_24h": None,
+                           "low_24h": None}}
 
 
 def _env_float(name: str, default: float) -> float:
@@ -456,6 +543,11 @@ class RealtimeEngine:
             self._event, signal_label="ai signal", **common) \
             if self.ai_client is not None else None
         self.status: dict = {"running": False}
+        # Dashboard chart cache (H1 candles + technicals, <=1 fetch/60s).
+        self.chart_poll_sec = CHART_POLL_SEC
+        self._chart_cache: dict | None = None
+        self._chart_attempt_at: datetime | None = None
+        self._chart_error = ""
         self._stop = threading.Event()
         self._last_judgment_poll = 0.0
         self._judgment: Judgment | None = None
@@ -545,6 +637,26 @@ class RealtimeEngine:
             "judgment_updated_at": judgment.updated_at.isoformat()
             if judgment.updated_at else None})
 
+    def _chart_status(self, now: datetime) -> dict:
+        """H1 chart + technicals, fetched at most once per chart_poll_sec
+        (attempt-based, so failures throttle too). Keeps the last good
+        payload; failures surface as chart["error"]."""
+        if self._chart_attempt_at is None or (
+                now - self._chart_attempt_at).total_seconds() \
+                >= self.chart_poll_sec:
+            self._chart_attempt_at = now
+            try:
+                candles = self.client.get_historical_prices(
+                    self.instrument, "HOUR", CHART_CANDLES_FETCH)
+                self._chart_cache = compute_chart(candles, now)
+                self._chart_error = ""
+            except Exception as exc:  # keep last cache, never break tick
+                self._chart_error = f"{type(exc).__name__}: {exc}"[:300]
+        chart = dict(self._chart_cache or _empty_chart())
+        if self._chart_error:
+            chart["error"] = self._chart_error
+        return chart
+
     # -- one loop iteration -------------------------------------------------
     def tick(self) -> dict:
         now = datetime.now(JST)
@@ -630,6 +742,7 @@ class RealtimeEngine:
                                   "entry_block_reason": ai_block}),
             },
             "comparison": self._comparison_status(price),
+            "chart": self._chart_status(now),
             "kill_switch": self.kill_path.exists(),
             "daily_realized_pips": self._daily()["realized_pips"],
             "rules": {"quantity": self.quantity,
