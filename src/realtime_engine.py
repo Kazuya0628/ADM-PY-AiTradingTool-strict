@@ -80,6 +80,22 @@ class SimTrader:
         self.signal_label = signal_label
         self.account_id = getattr(client, "account_id", None)
         self.block_reason = ""
+        # Cumulative comparison stats, persisted in the state file.
+        # Backfill for state files written before these fields existed.
+        try:
+            state["cumulative_realized_pips"] = float(
+                state.get("cumulative_realized_pips") or 0.0)
+        except (TypeError, ValueError):
+            state["cumulative_realized_pips"] = 0.0
+        try:
+            state["closed_trades"] = int(state.get("closed_trades") or 0)
+        except (TypeError, ValueError):
+            state["closed_trades"] = 0
+        # Account balance cache (in memory only, refreshed <=1/300s).
+        self._balance_cache: dict | None = None
+        self._balance_fetched_at: datetime | None = None
+        self._balance_attempt_at: datetime | None = None
+        self._balance_error = ""
 
     def _event(self, kind: str, **fields) -> None:
         self._event_fn(kind, strategy=self.name, **fields)
@@ -195,6 +211,11 @@ class SimTrader:
             else (entry - price) / PIP
         self.daily()["realized_pips"] = round(
             self.daily()["realized_pips"] + pips, 1)
+        self.state["cumulative_realized_pips"] = round(
+            float(self.state.get("cumulative_realized_pips") or 0.0)
+            + pips, 1)
+        self.state["closed_trades"] = \
+            int(self.state.get("closed_trades") or 0) + 1
         self._event("exit", direction=position["direction"],
                     entry_price=entry, exit_price=price,
                     realized_pips=round(pips, 1), reason=reason,
@@ -296,7 +317,31 @@ class SimTrader:
         self.block_reason = block
         return block, position
 
+    def _refresh_balance(self, now: datetime | None = None) -> None:
+        """Fetch account balance at most once per 300s (attempt-based,
+        so failures throttle too). Keeps the last good values."""
+        now = now or datetime.now(JST)
+        if self._balance_attempt_at is not None and \
+                (now - self._balance_attempt_at).total_seconds() < 300:
+            return
+        self._balance_attempt_at = now
+        try:
+            info = self.client.get_account_info() or {}
+        except Exception as exc:  # keep last cache, surface the error
+            self._balance_error = f"{type(exc).__name__}: {exc}"
+            return
+        self._balance_cache = {
+            "balance": info.get("balance"),
+            "nav": info.get("nav"),
+            "currency": info.get("currency"),
+        }
+        if info.get("account_id"):
+            self.account_id = info["account_id"]
+        self._balance_fetched_at = now
+        self._balance_error = ""
+
     def status(self, price: float | None) -> dict:
+        self._refresh_balance()
         position = self.state.get("position")
         unreal = None
         if position and price:
@@ -310,6 +355,15 @@ class SimTrader:
                          if position else None),
             "unrealized_pips": unreal,
             "daily_realized_pips": self.daily()["realized_pips"],
+            "cumulative_realized_pips":
+                float(self.state.get("cumulative_realized_pips") or 0.0),
+            "closed_trades": int(self.state.get("closed_trades") or 0),
+            "balance": (self._balance_cache or {}).get("balance"),
+            "nav": (self._balance_cache or {}).get("nav"),
+            "currency": (self._balance_cache or {}).get("currency"),
+            "balance_fetched_at": self._balance_fetched_at.isoformat()
+            if self._balance_fetched_at else None,
+            "balance_error": self._balance_error,
             "entry_block_reason": self.block_reason,
         }
 
@@ -567,6 +621,12 @@ class RealtimeEngine:
                                   "account_id": None, "position": None,
                                   "unrealized_pips": None,
                                   "daily_realized_pips": 0.0,
+                                  "cumulative_realized_pips": 0.0,
+                                  "closed_trades": 0,
+                                  "balance": None, "nav": None,
+                                  "currency": None,
+                                  "balance_fetched_at": None,
+                                  "balance_error": "",
                                   "entry_block_reason": ai_block}),
             },
             "comparison": self._comparison_status(price),
