@@ -84,6 +84,31 @@ def parse_judgment(payload: dict) -> Judgment:
     )
 
 
+class TeamJudgmentFeed:
+    """AI-team judgment JSON file (third, paper-only strategy).
+
+    Same shape as the はやちゃん judgment, but confidence may be a
+    number (0-100) and the timestamp key is ``updated_at``. Written by
+    scripts/team_analysis_request.py --parse from the AI team's board
+    task result. A missing/unreadable file yields None (=> skip) with
+    ``last_error`` set; staleness is judged by the engine.
+    """
+
+    def __init__(self, file_path: str = "") -> None:
+        self.file_path = file_path or os.getenv("TEAM_JUDGMENT_FILE", "")
+        self._feed = JudgmentFeed(file_path=self.file_path) \
+            if self.file_path else None
+        self.last_error: str = "" if self._feed else \
+            "TEAM_JUDGMENT_FILE not set"
+
+    def poll(self, force: bool = False) -> Judgment | None:
+        if self._feed is None:
+            return None
+        judgment = self._feed.poll(force=force)
+        self.last_error = self._feed.last_error
+        return judgment
+
+
 class JudgmentFeed:
     """Polls the judgment JSON from a file or URL, caching the last good one."""
 

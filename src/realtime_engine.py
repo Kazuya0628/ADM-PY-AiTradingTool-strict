@@ -35,7 +35,8 @@ from pathlib import Path
 from src.ai_strategy import LegacyAIStrategy
 from src.brokers.saxo_client import SaxoClient, SaxoError
 from src.paper_portfolio import PaperPortfolio
-from src.strategies.supervisor_judgment import Judgment, JudgmentFeed
+from src.strategies.supervisor_judgment import (Judgment, JudgmentFeed,
+                                              TeamJudgmentFeed)
 
 JST = timezone(timedelta(hours=9))
 PIP = 0.01  # USD/JPY 1 pip = 0.01 yen
@@ -317,7 +318,7 @@ class RealtimeEngine:
     def __init__(self, client: SaxoClient | None = None,
                  feed: JudgmentFeed | None = None,
                  data_dir: str | Path = "data",
-                 ai_client=None) -> None:
+                 ai_client=None, team_feed=None) -> None:
         self.client = client or SaxoClient.from_env()
         # Second SIM account for the legacy AI strategy (real SIM
         # orders). Enabled only when SAXO_AI_CONNECTOR names its Muse
@@ -370,6 +371,17 @@ class RealtimeEngine:
             quantity=self.quantity, stop_pips=self.stop_pips,
             trail_pips=self.trail_pips,
             daily_loss_limit_pips=self.daily_loss_limit_pips)
+        # Third strategy: AI-team judgment, paper only (no SIM account).
+        self.paper_team = PaperPortfolio(
+            "team", self.data_dir / "paper-team.json",
+            quantity=self.quantity, stop_pips=self.stop_pips,
+            trail_pips=self.trail_pips,
+            daily_loss_limit_pips=self.daily_loss_limit_pips)
+        self.team_max_age_min = _env_float("TEAM_JUDGMENT_MAX_AGE_MIN", 360)
+        self.team_feed = team_feed or TeamJudgmentFeed(
+            file_path=os.getenv("TEAM_JUDGMENT_FILE", "")
+            or str(self.data_dir / "team-judgment.json"))
+        self._team_judgment: Judgment | None = None
         self.ai_strategy = LegacyAIStrategy(self.client)
         hours = lambda: (self.no_entry_start_hour,  # noqa: E731
                          self.no_entry_end_hour)
@@ -585,6 +597,7 @@ class RealtimeEngine:
         if market_open:
             self.paper_hayachan.on_quote(bid, ask, now)
             self.paper_ai.on_quote(bid, ask, now)
+            self.paper_team.on_quote(bid, ask, now)
         self.paper_hayachan.on_signal(
             hayachan_signal, bid, ask, now,
             reason=judgment.headline if judgment else "",
@@ -593,6 +606,36 @@ class RealtimeEngine:
             ai_signal, bid, ask, now,
             reason=self.ai_strategy.last_signal.get("reasoning", ""),
             guards_ok=guards_ok)
+        self._team_judgment = self.team_feed.poll()
+        team = self._team_judgment
+        team_signal = team.judgment if team and team.is_fresh(
+            self.team_max_age_min, now) else "skip"
+        self.paper_team.on_signal(
+            team_signal, bid, ask, now,
+            reason=team.headline if team else "", guards_ok=guards_ok)
+
+    def _team_signal_status(self) -> dict:
+        team = self._team_judgment
+        if team is None:
+            return {"direction": "skip", "raw_direction": None,
+                    "confidence": None, "headline": "", "reasons": [],
+                    "updated_at": None, "age_minutes": None,
+                    "error": self.team_feed.last_error
+                    or "no team judgment yet"}
+        age = team.age_minutes()
+        fresh = team.is_fresh(self.team_max_age_min)
+        return {
+            "direction": team.judgment if fresh else "skip",
+            "raw_direction": team.judgment,
+            "confidence": team.confidence,
+            "headline": team.headline,
+            "reasons": team.reasons,
+            "updated_at": team.updated_at.isoformat()
+            if team.updated_at else None,
+            "age_minutes": round(age, 1) if age is not None else None,
+            "error": "" if fresh else
+                     f"team judgment stale (>{self.team_max_age_min:.0f}min)",
+        }
 
     def _comparison_status(self, price: float | None) -> dict:
         return {
@@ -605,6 +648,10 @@ class RealtimeEngine:
             "ai_legacy": {
                 "signal": self.ai_strategy.last_signal,
                 "stats": self.paper_ai.stats(price),
+            },
+            "team": {
+                "signal": self._team_signal_status(),
+                "stats": self.paper_team.stats(price),
             },
             "rules": {"quantity": self.quantity,
                       "stop_pips": self.stop_pips, "take_profit": None,
@@ -720,7 +767,8 @@ th:first-child,td:first-child{text-align:left}</style></head><body>
 トレーリング）</div><table><thead><tr><th>戦略</th><th>シグナル</th>
 <th>建玉</th><th>含みpips</th><th>累計pips</th><th>累計円</th>
 <th>勝率</th><th>PF</th><th>最大DD</th><th>取引数</th></tr></thead>
-<tbody id="comparison"></tbody></table><small id="aiSignal"></small></div>
+<tbody id="comparison"></tbody></table><small id="aiSignal"></small>
+<br><small id="teamSignal"></small></div>
 <div class="card"><div>Saxo SIM実注文（口座別）</div><table><thead><tr>
 <th>戦略/口座</th><th>建玉</th><th>ストップ</th><th>含みpips</th>
 <th>本日確定pips</th><th>新規不可理由</th></tr></thead>
@@ -780,7 +828,14 @@ async function refresh(){
  comparison.innerHTML=
   row('はやちゃん判断',cmp.hayachan,(cmp.hayachan||{}).signal)+
   row('従来AI戦略(Gemini)',cmp.ai_legacy,
-      ((cmp.ai_legacy||{}).signal||{}).direction);
+      ((cmp.ai_legacy||{}).signal||{}).direction)+
+  row('AIチーム判断',cmp.team,
+      ((cmp.team||{}).signal||{}).direction);
+ const tm=(cmp.team||{}).signal||{};
+ teamSignal.textContent='AIチーム: '+(tm.headline||'-')+
+  (tm.confidence?' 確度'+tm.confidence:'')+
+  (tm.updated_at?' 更新'+tm.updated_at:'')+
+  (tm.error?' ⚠ '+tm.error:'');
  const ai=(cmp.ai_legacy||{}).signal||{};
  aiSignal.textContent='AI戦略: '+(ai.pattern||'-')+
   (ai.confidence!=null?' 確度'+ai.confidence+'%':'')+

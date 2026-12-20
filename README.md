@@ -47,8 +47,15 @@
   （未設定時はペーパーのみ）。ペーパー比較は公平比較のため併走する。Gemini認証は Museコネクタ（`GEMINI_AUTH=muse`、
   既定）または `GEMINI_API_KEY`。Google AI Proのサブスク枠はAPI利用を
   含まない。
+- **第3戦略（AIチーム判断・ペーパーのみ）**: AIチーム運用ボードへ
+  `scripts/team_analysis_request.py` が生成するドル円H1要約タスクを登録し、
+  チームのJSON回答（buy/sell/skip・確度・根拠）を同スクリプト `--parse` で
+  `TEAM_JUDGMENT_FILE`（既定 `<REALTIME_DATA_DIR>/team-judgment.json`）へ
+  書き出す。エンジンは同一ルールでペーパー建玉のみ運用し（SIM実注文なし）、
+  判断が6時間（`TEAM_JUDGMENT_MAX_AGE_MIN`）より古い／ファイルが無い場合は
+  見送りとして理由をダッシュボードに表示する。Gemini戦略は継続。
 - **旧モード**: Gemini分析＋ペーパートレードは `DATA_SOURCE=oanda|twelvedata`
   で従来どおり（`python main.py`）。
-- **テスト**: `pytest tests/test_saxo_realtime.py tests/test_dual_strategy.py tests/test_ai_sim_trading.py`
+- **テスト**: `pytest tests/test_saxo_realtime.py tests/test_dual_strategy.py tests/test_ai_sim_trading.py tests/test_team_strategy.py`
 > 命名規則の例外: 既存リポジトリ名 `ai-trading-tool` は改名しない（デプロイ・リンク破壊回避）。公開範囲も所有者の決定を維持する。
 <!-- SECTION:PROJECT_CUSTOM_END -->
