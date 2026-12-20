@@ -34,8 +34,19 @@
   gethayachananalysisを1時間ごとに書き出したJSON）または `JUDGMENT_URL`。
 - **ダッシュボード**: 起動中 `http://127.0.0.1:8765/` に価格・判断・建玉・
   ストップ・イベント・キルスイッチをリアルタイム表示。
+- **ドル円専用**: `INSTRUMENT`（旧 `TRADE_INSTRUMENT`）にUSD_JPY以外を
+  設定すると起動を拒否する。
+- **戦略比較（ペーパー）**: はやちゃん判断と従来AI戦略（Geminiチャート
+  分析、1時間ごと・確度55%以上で採用）が、同一のSaxoリアルタイム価格・
+  同一ルール（1,000通貨・損切り30pips・利確なしトレーリング・判断反転で
+  決済・日次損失60pipsで新規停止）でペーパー建玉を運用し、ダッシュ
+  ボードに累計pips/円・勝率・PF・最大DD・取引数を並べて表示する。
+  約定は実bid/ask（スプレッド込み）。はやちゃん判断は従来どおりSaxo SIM
+  への実注文も継続する。Gemini認証は Museコネクタ（`GEMINI_AUTH=muse`、
+  既定）または `GEMINI_API_KEY`。Google AI Proのサブスク枠はAPI利用を
+  含まない。
 - **旧モード**: Gemini分析＋ペーパートレードは `DATA_SOURCE=oanda|twelvedata`
   で従来どおり（`python main.py`）。
-- **テスト**: `pytest tests/test_saxo_realtime.py`
+- **テスト**: `pytest tests/test_saxo_realtime.py tests/test_dual_strategy.py`
 > 命名規則の例外: 既存リポジトリ名 `ai-trading-tool` は改名しない（デプロイ・リンク破壊回避）。公開範囲も所有者の決定を維持する。
 <!-- SECTION:PROJECT_CUSTOM_END -->

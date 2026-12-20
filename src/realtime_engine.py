@@ -32,7 +32,9 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from src.ai_strategy import LegacyAIStrategy
 from src.brokers.saxo_client import SaxoClient, SaxoError
+from src.paper_portfolio import PaperPortfolio
 from src.strategies.supervisor_judgment import Judgment, JudgmentFeed
 
 JST = timezone(timedelta(hours=9))
@@ -58,8 +60,14 @@ class RealtimeEngine:
         self.status_path = self.data_dir / "realtime-status.json"
         self.events_path = self.data_dir / "realtime-events.jsonl"
         self.kill_path = self.data_dir / "KILL"
+        # USD/JPY only (owner decision 2026-12-20): refuse anything else.
+        self.instrument = os.getenv("INSTRUMENT") or os.getenv(
+            "TRADE_INSTRUMENT", "USD_JPY")
+        if self.instrument != "USD_JPY":
+            raise ValueError(
+                f"USD/JPY-only app: INSTRUMENT={self.instrument!r} "
+                "is not supported")
         # Trial rules (owner-approved); all overridable by env.
-        self.instrument = os.getenv("TRADE_INSTRUMENT", "USD_JPY")
         self.quantity = int(_env_float("TRADE_QUANTITY", 1000))
         self.stop_pips = _env_float("TRADE_STOP_PIPS", 30)
         self.trail_pips = _env_float("TRADE_TRAIL_PIPS", 30)
@@ -70,6 +78,20 @@ class RealtimeEngine:
         self.price_poll_sec = _env_float("PRICE_POLL_SEC", 5)
         self.judgment_poll_sec = _env_float("JUDGMENT_POLL_SEC", 30)
         self.state: dict = self._load_state()
+        # Fair comparison: both strategies paper-trade the same quote
+        # under identical rules; はやちゃん additionally trades Saxo SIM
+        # for real (existing behavior below, unchanged).
+        self.paper_hayachan = PaperPortfolio(
+            "hayachan", self.data_dir / "paper-hayachan.json",
+            quantity=self.quantity, stop_pips=self.stop_pips,
+            trail_pips=self.trail_pips,
+            daily_loss_limit_pips=self.daily_loss_limit_pips)
+        self.paper_ai = PaperPortfolio(
+            "ai_legacy", self.data_dir / "paper-ai_legacy.json",
+            quantity=self.quantity, stop_pips=self.stop_pips,
+            trail_pips=self.trail_pips,
+            daily_loss_limit_pips=self.daily_loss_limit_pips)
+        self.ai_strategy = LegacyAIStrategy(self.client)
         self.status: dict = {"running": False}
         self._stop = threading.Event()
         self._last_judgment_poll = 0.0
@@ -220,6 +242,7 @@ class RealtimeEngine:
         quote = self.client.get_market_info(self.instrument)
         price = quote.get("mid") or quote.get("bid")
         market_open = bool(quote.get("market_open"))
+        self._update_paper_comparison(judgment, quote, market_open, now)
         saxo_pos, stop_order = self._saxo_position_and_stop()
 
         # Position disappeared at Saxo (stop hit / closed): record exit.
@@ -315,6 +338,7 @@ class RealtimeEngine:
             "position": ({**position, "unrealized_pips": unreal}
                          if position else None),
             "entry_block_reason": block,
+            "comparison": self._comparison_status(price),
             "kill_switch": self.kill_path.exists(),
             "daily_realized_pips": self._daily()["realized_pips"],
             "rules": {"quantity": self.quantity,
@@ -325,6 +349,51 @@ class RealtimeEngine:
         }
         self._write_status()
         return self.status
+
+    def _update_paper_comparison(self, judgment: Judgment | None,
+                                 quote: dict, market_open: bool,
+                                 now: datetime) -> None:
+        """Run both paper portfolios on this tick's quote (fair rules)."""
+        bid, ask = quote.get("bid"), quote.get("ask")
+        if bid is None or ask is None:
+            return
+        guards_ok = market_open and not self.kill_path.exists() and not (
+            self.no_entry_start_hour <= now.hour < self.no_entry_end_hour)
+        hayachan_signal = judgment.judgment if judgment \
+            and judgment.is_fresh(self.judgment_max_age_min) else "skip"
+        self.ai_strategy.maybe_refresh(now)
+        ai_signal = self.ai_strategy.current_direction(now)
+        if market_open:
+            self.paper_hayachan.on_quote(bid, ask, now)
+            self.paper_ai.on_quote(bid, ask, now)
+        self.paper_hayachan.on_signal(
+            hayachan_signal, bid, ask, now,
+            reason=judgment.headline if judgment else "",
+            guards_ok=guards_ok)
+        self.paper_ai.on_signal(
+            ai_signal, bid, ask, now,
+            reason=self.ai_strategy.last_signal.get("reasoning", ""),
+            guards_ok=guards_ok)
+
+    def _comparison_status(self, price: float | None) -> dict:
+        return {
+            "hayachan": {
+                "signal": (self._judgment.judgment if self._judgment
+                           and self._judgment.is_fresh(
+                               self.judgment_max_age_min) else "skip"),
+                "stats": self.paper_hayachan.stats(price),
+            },
+            "ai_legacy": {
+                "signal": self.ai_strategy.last_signal,
+                "stats": self.paper_ai.stats(price),
+            },
+            "rules": {"quantity": self.quantity,
+                      "stop_pips": self.stop_pips, "take_profit": None,
+                      "trail_pips": self.trail_pips,
+                      "daily_loss_limit_pips":
+                          self.daily_loss_limit_pips,
+                      "fills": "live bid/ask (spread included)"},
+        }
 
     def _enter(self, judgment: Judgment, quote: dict) -> None:
         direction = judgment.judgment.upper()
@@ -435,10 +504,17 @@ color:#e8ecf4}h1{font-size:18px}.card{background:#1a2233;border-radius:12px;
 padding:14px;margin:10px 0}.big{font-size:34px;font-weight:700}
 .buy{color:#4ade80}.sell{color:#f87171}.skip{color:#facc15}
 small{color:#94a3b8}button{padding:8px 14px;border-radius:8px;border:0;
-cursor:pointer}</style></head><body>
+cursor:pointer}table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:6px 4px;text-align:right;border-bottom:1px solid #2a3550}
+th:first-child,td:first-child{text-align:left}</style></head><body>
 <h1>⚡ はやちゃん判断 自動売買（Saxo <span id="env"></span>）</h1>
 <div class="card"><div>ドル円 <span id="mkt"></span></div>
 <div class="big" id="price">-</div><small id="quoteAt"></small></div>
+<div class="card"><div>戦略比較（同一条件ペーパー：1,000通貨・損切り30pips・
+トレーリング）</div><table><thead><tr><th>戦略</th><th>シグナル</th>
+<th>建玉</th><th>含みpips</th><th>累計pips</th><th>累計円</th>
+<th>勝率</th><th>PF</th><th>最大DD</th><th>取引数</th></tr></thead>
+<tbody id="comparison"></tbody></table><small id="aiSignal"></small></div>
 <div class="card"><div>はやちゃん判断（監督基準モニター）</div>
 <div class="big" id="judgment">-</div><div id="headline"></div>
 <small id="judgeAge"></small><ul id="reasons"></ul></div>
@@ -472,6 +548,27 @@ async function refresh(){
   s.entry_block_reason:'';
  daily.textContent=s.daily_realized_pips;
  kill.textContent=s.kill_switch?'⛔ 停止中':'';
+ const cmp=s.comparison||{};
+ const sigJa={buy:'買い',sell:'売り',skip:'見送り'};
+ const row=(name,entry,sig)=>{const st=(entry||{}).stats||{};
+  const p=st.position;
+  return `<tr><td>${name}</td><td>${sigJa[sig]||sig||'-'}</td>`+
+  `<td>${p?p.direction+' '+p.entry_price:'なし'}</td>`+
+  `<td>${st.unrealized_pips??'-'}</td><td>${st.total_pips??'-'}</td>`+
+  `<td>${st.total_jpy??'-'}</td>`+
+  `<td>${st.win_rate!=null?st.win_rate+'%':'-'}</td>`+
+  `<td>${st.profit_factor??'-'}</td>`+
+  `<td>${st.max_drawdown_pips??'-'}</td><td>${st.trades??'-'}</td></tr>`};
+ comparison.innerHTML=
+  row('はやちゃん判断',cmp.hayachan,(cmp.hayachan||{}).signal)+
+  row('従来AI戦略(Gemini)',cmp.ai_legacy,
+      ((cmp.ai_legacy||{}).signal||{}).direction);
+ const ai=(cmp.ai_legacy||{}).signal||{};
+ aiSignal.textContent='AI戦略: '+(ai.pattern||'-')+
+  (ai.confidence!=null?' 確度'+ai.confidence+'%':'')+
+  (ai.updated_at?' 更新'+ai.updated_at:'')+
+  (ai.error?' ⚠ '+ai.error:'')+
+  (ai.reasoning?' / '+ai.reasoning:'');
  const e=await (await fetch('/api/events')).json();
  events.textContent=e.events.slice(-15).map(x=>x.at+' '+x.kind+' '+
   JSON.stringify({...x,at:undefined,kind:undefined})).join('\\n');
