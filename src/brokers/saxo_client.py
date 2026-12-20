@@ -118,7 +118,8 @@ class SaxoClient:
                 pass
 
     @classmethod
-    def from_env(cls, env: dict[str, str] | None = None) -> "SaxoClient":
+    def from_env(cls, env: dict[str, str] | None = None,
+                 connector_id: str | None = None) -> "SaxoClient":
         env = env if env is not None else dict(os.environ)
         saxo_env = env.get("SAXO_ENV", "sim").lower()
         default_connector = ("custom.saxo-openapi-sim" if saxo_env == "sim"
@@ -126,7 +127,8 @@ class SaxoClient:
         return cls(
             environment=saxo_env,
             auth=env.get("SAXO_AUTH", "muse"),
-            connector_id=env.get("SAXO_MUSE_CONNECTOR") or default_connector,
+            connector_id=connector_id or env.get("SAXO_MUSE_CONNECTOR")
+            or default_connector,
             app_key=env.get("SAXO_APP_KEY", ""),
             app_secret=env.get("SAXO_APP_SECRET", ""),
             refresh_token=env.get("SAXO_REFRESH_TOKEN", ""),

@@ -48,11 +48,290 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+class SimTrader:
+    """One strategy's real Saxo SIM position management.
+
+    Identical rules for every strategy: USD/JPY, fixed quantity, market
+    entry with a related stop (never a preset take-profit), trailing
+    ratchet, flip-close, Saxo read-back as source of truth, pending-entry
+    duplicate prevention, missing-stop repair, night/kill/daily-loss
+    guards. State dict shape: {position, pending_entry, daily{...}}.
+    """
+
+    def __init__(self, client, name: str, state: dict, save,
+                 event, instrument: str = "USD_JPY", quantity: int = 1000,
+                 stop_pips: float = 30, trail_pips: float = 30,
+                 daily_loss_limit_pips: float = 60,
+                 no_entry_hours=(0, 7), kill_path: Path | None = None,
+                 signal_label: str = "signal") -> None:
+        self.client = client
+        self.name = name
+        self.state = state
+        self._save = save
+        self._event_fn = event
+        self.instrument = instrument
+        self.quantity = quantity
+        self.stop_pips = stop_pips
+        self.trail_pips = trail_pips
+        self.daily_loss_limit_pips = daily_loss_limit_pips
+        self.no_entry_hours = no_entry_hours  # tuple or callable -> tuple
+        self.kill_path = kill_path
+        self.signal_label = signal_label
+        self.account_id = getattr(client, "account_id", None)
+        self.block_reason = ""
+
+    def _event(self, kind: str, **fields) -> None:
+        self._event_fn(kind, strategy=self.name, **fields)
+
+    def _hours(self) -> tuple[int, int]:
+        hours = self.no_entry_hours
+        return hours() if callable(hours) else hours
+
+    def daily(self) -> dict:
+        today = datetime.now(JST).date().isoformat()
+        if self.state["daily"].get("date") != today:
+            self.state["daily"] = {"date": today, "realized_pips": 0.0}
+        return self.state["daily"]
+
+    def entry_block_reason(self, signal: str | None, fresh: bool,
+                           market_open: bool,
+                           now: datetime | None = None) -> str:
+        now = now or datetime.now(JST)
+        if self.kill_path is not None and self.kill_path.exists():
+            return "kill switch ON"
+        if not market_open:
+            return "market closed"
+        start, end = self._hours()
+        if start <= now.hour < end:
+            return f"no-entry hours ({start}:00-{end}:00 JST)"
+        if signal is None:
+            return f"no {self.signal_label} yet"
+        if signal not in ("buy", "sell"):
+            return f"{self.signal_label} is skip"
+        if not fresh:
+            return f"{self.signal_label} stale"
+        if self.daily()["realized_pips"] <= -self.daily_loss_limit_pips:
+            return "daily loss limit reached"
+        return ""
+
+    def trailing_stop_candidate(self, position: dict,
+                                price: float) -> float | None:
+        """New stop price if the ratchet should move, else None.
+
+        +trail pips unrealized starts the ratchet (stop ~breakeven),
+        then the stop follows trail pips behind the best price;
+        favorable direction only.
+        """
+        entry, direction = position["entry_price"], position["direction"]
+        best = position.get("best_price", entry)
+        if direction == "BUY":
+            best = max(best, price)
+            unreal_pips = (price - entry) / PIP
+            candidate = best - self.trail_pips * PIP
+            current = position["stop_price"]
+            if unreal_pips >= self.trail_pips and candidate > current + PIP:
+                position["best_price"] = best
+                return round(candidate, 3)
+        else:
+            best = min(best, price)
+            unreal_pips = (entry - price) / PIP
+            candidate = best + self.trail_pips * PIP
+            current = position["stop_price"]
+            if unreal_pips >= self.trail_pips and candidate < current - PIP:
+                position["best_price"] = best
+                return round(candidate, 3)
+        position["best_price"] = best
+        return None
+
+    def _saxo_position_and_stop(self) -> tuple[dict | None, dict | None]:
+        uic = self.client.resolve_uic(self.instrument)
+        positions = [p for p in self.client.get_positions()
+                     if p["uic"] == uic]
+        orders = [o for o in self.client.get_orders() if o["uic"] == uic]
+        stop_order = next((o for o in orders
+                           if o["order_type"] == "Stop"), None)
+        return (positions[0] if positions else None), stop_order
+
+    def _adopt_position(self, saxo_pos: dict, stop_order: dict | None,
+                        price: float) -> None:
+        entry = saxo_pos["entry_price"]
+        direction = saxo_pos["direction"]
+        if stop_order and stop_order.get("price"):
+            stop_price = float(stop_order["price"])
+            stop_order_id = stop_order["order_id"]
+        else:
+            # Position without a stop must not persist: place one now.
+            stop_price = round(entry - self.stop_pips * PIP, 3) \
+                if direction == "BUY" else \
+                round(entry + self.stop_pips * PIP, 3)
+            self._event("stop_missing_repair", direction=direction,
+                        entry_price=entry, stop_price=stop_price)
+            result = self.client.place_stop_order(
+                self.instrument, direction, saxo_pos["size"], stop_price)
+            stop_order_id = result["order_id"]
+        old = self.state.get("position") or {}
+        pending = self.state.get("pending_entry") or {}
+        self.state["position"] = {
+            "direction": direction, "quantity": saxo_pos["size"],
+            "entry_price": entry, "stop_price": stop_price,
+            "stop_order_id": stop_order_id,
+            "best_price": max(entry, price) if direction == "BUY"
+                          else min(entry, price),
+            "opened_at": old.get("opened_at") or
+                         datetime.now(JST).isoformat(),
+            "judgment": old.get("judgment"),
+            "signal_meta": old.get("signal_meta") or pending.get("meta"),
+        }
+        self.state["pending_entry"] = None
+        self._save()
+
+    def _record_exit(self, price: float, reason: str) -> None:
+        position = self.state.get("position")
+        if not position:
+            return
+        entry = position["entry_price"]
+        pips = (price - entry) / PIP if position["direction"] == "BUY" \
+            else (entry - price) / PIP
+        self.daily()["realized_pips"] = round(
+            self.daily()["realized_pips"] + pips, 1)
+        self._event("exit", direction=position["direction"],
+                    entry_price=entry, exit_price=price,
+                    realized_pips=round(pips, 1), reason=reason,
+                    approx=True)
+        self.state["position"] = None
+        self._save()
+
+    def enter(self, signal: str, quote: dict,
+              meta: dict | None = None) -> None:
+        direction = signal.upper()
+        ref = quote["ask"] if direction == "BUY" else quote["bid"]
+        stop_price = round(ref - self.stop_pips * PIP, 3) \
+            if direction == "BUY" else round(ref + self.stop_pips * PIP, 3)
+        # Record intent before ordering so a crash cannot double-enter.
+        self.state["pending_entry"] = {
+            "at": datetime.now(JST).isoformat(), "direction": direction,
+            "reference_price": ref, "stop_price": stop_price,
+            "meta": meta or {},
+        }
+        self._save()
+        result = self.client.open_position(
+            self.instrument, direction, self.quantity,
+            stop_loss=stop_price)  # no take-profit, by design
+        self._event("entry", direction=direction, quantity=self.quantity,
+                    reference_price=ref, stop_price=stop_price,
+                    order_id=result["order_id"], **(meta or {}))
+        # Read back from Saxo (source of truth) on the next tick; keep
+        # the pending marker until the position is adopted.
+
+    def tick(self, signal: str | None, fresh: bool, quote: dict,
+             market_open: bool, now: datetime,
+             meta: dict | None = None) -> tuple[str, dict | None]:
+        """Reconcile with Saxo and act on this strategy's signal."""
+        price = quote.get("mid") or quote.get("bid")
+        saxo_pos, stop_order = self._saxo_position_and_stop()
+        # Position disappeared at Saxo (stop hit / closed): record exit.
+        if self.state.get("position") and not saxo_pos:
+            self._record_exit(price, "position closed at Saxo (stop/manual)")
+        # Adopt whatever Saxo says is open (source of truth).
+        if saxo_pos:
+            known = self.state.get("position") or {}
+            if known.get("entry_price") != saxo_pos["entry_price"] \
+                    or known.get("direction") != saxo_pos["direction"]:
+                self._adopt_position(saxo_pos, stop_order, price)
+                self._event("position_adopted",
+                            direction=saxo_pos["direction"],
+                            entry_price=saxo_pos["entry_price"],
+                            stop_price=self.state["position"]["stop_price"])
+            elif stop_order and stop_order.get("price"):
+                self.state["position"]["stop_price"] = float(
+                    stop_order["price"])
+                self.state["position"]["stop_order_id"] = \
+                    stop_order["order_id"]
+
+        position = self.state.get("position")
+        block = ""
+        if position and market_open:
+            # Signal flip -> close now, cancel leftover stop.
+            if signal in ("buy", "sell") and fresh \
+                    and signal.upper() != position["direction"]:
+                result = self.client.close_position(
+                    instrument=self.instrument)
+                if stop_order:
+                    try:
+                        self.client.cancel_order(stop_order["order_id"])
+                    except SaxoError:
+                        pass
+                self._event("close_on_flip", order_id=result["order_id"],
+                            judgment=signal)
+                self._record_exit(price, "signal flip")
+                position = None
+            else:
+                candidate = self.trailing_stop_candidate(position, price)
+                if candidate is not None and position.get("stop_order_id"):
+                    self.client.update_position(
+                        position["stop_order_id"], stop_level=candidate)
+                    self._event("stop_move", direction=position["direction"],
+                                from_price=position["stop_price"],
+                                to_price=candidate, price=price)
+                    position["stop_price"] = candidate
+                self._save()
+        elif not position:
+            block = self.entry_block_reason(signal, fresh, market_open, now)
+            pending = self.state.get("pending_entry")
+            if pending and not saxo_pos and not stop_order:
+                # A previous entry attempt left nothing at Saxo; clear
+                # it after 10 minutes so a fresh signal can enter again.
+                started = datetime.fromisoformat(pending["at"])
+                if now - started > timedelta(minutes=10):
+                    self.state["pending_entry"] = None
+                    self._save()
+                    pending = None
+            if not block and not pending and not saxo_pos \
+                    and not stop_order:
+                self.enter(signal, quote, meta)
+                position = self.state.get("position")
+            elif not block and (saxo_pos or stop_order or pending):
+                block = "existing position/order (duplicate prevention)"
+        self.block_reason = block
+        return block, position
+
+    def status(self, price: float | None) -> dict:
+        position = self.state.get("position")
+        unreal = None
+        if position and price:
+            unreal = round(((price - position["entry_price"]) / PIP
+                            if position["direction"] == "BUY"
+                            else (position["entry_price"] - price) / PIP), 1)
+        return {
+            "enabled": True,
+            "account_id": self.account_id,
+            "position": ({**position, "unrealized_pips": unreal}
+                         if position else None),
+            "unrealized_pips": unreal,
+            "daily_realized_pips": self.daily()["realized_pips"],
+            "entry_block_reason": self.block_reason,
+        }
+
+
 class RealtimeEngine:
     def __init__(self, client: SaxoClient | None = None,
                  feed: JudgmentFeed | None = None,
-                 data_dir: str | Path = "data") -> None:
+                 data_dir: str | Path = "data",
+                 ai_client=None) -> None:
         self.client = client or SaxoClient.from_env()
+        # Second SIM account for the legacy AI strategy (real SIM
+        # orders). Enabled only when SAXO_AI_CONNECTOR names its Muse
+        # connector (e.g. custom.saxo-openapi-sim-ai); paper comparison
+        # runs regardless.
+        self.ai_connector = os.getenv("SAXO_AI_CONNECTOR", "")
+        if ai_client is not None:
+            self.ai_client = ai_client
+        elif self.ai_connector:
+            self.ai_client = SaxoClient(
+                environment=os.getenv("SAXO_ENV", "sim"), auth="muse",
+                connector_id=self.ai_connector)
+        else:
+            self.ai_client = None
         self.feed = feed or JudgmentFeed()
         self.data_dir = Path(data_dir).expanduser()
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -92,6 +371,24 @@ class RealtimeEngine:
             trail_pips=self.trail_pips,
             daily_loss_limit_pips=self.daily_loss_limit_pips)
         self.ai_strategy = LegacyAIStrategy(self.client)
+        hours = lambda: (self.no_entry_start_hour,  # noqa: E731
+                         self.no_entry_end_hour)
+        common = dict(instrument=self.instrument, quantity=self.quantity,
+                      stop_pips=self.stop_pips, trail_pips=self.trail_pips,
+                      daily_loss_limit_pips=self.daily_loss_limit_pips,
+                      no_entry_hours=hours, kill_path=self.kill_path)
+        # はやちゃん keeps the legacy state file/format untouched.
+        self.sim_hayachan = SimTrader(
+            self.client, "hayachan", self.state, self._save_state,
+            self._event, signal_label="judgment", **common)
+        self.ai_state_path = self.data_dir / "sim-ai_legacy-state.json"
+        self.sim_ai = SimTrader(
+            self.ai_client, "ai_legacy",
+            self._load_json_state(self.ai_state_path),
+            lambda: self._save_json_state(self.ai_state_path,
+                                          self.sim_ai.state),
+            self._event, signal_label="ai signal", **common) \
+            if self.ai_client is not None else None
         self.status: dict = {"running": False}
         self._stop = threading.Event()
         self._last_judgment_poll = 0.0
@@ -113,6 +410,28 @@ class RealtimeEngine:
         tmp.write_text(json.dumps(self.state, ensure_ascii=False, indent=1))
         tmp.replace(self.state_path)
 
+    @staticmethod
+    def _load_json_state(path: Path) -> dict:
+        if path.exists():
+            try:
+                state = json.loads(path.read_text())
+                state.setdefault("position", None)
+                state.setdefault("pending_entry", None)
+                state.setdefault("daily", {"date": "",
+                                            "realized_pips": 0.0})
+                return state
+            except (OSError, ValueError):
+                pass
+        return {"position": None, "pending_entry": None,
+                "daily": {"date": "", "realized_pips": 0.0}}
+
+    @staticmethod
+    def _save_json_state(path: Path, state: dict) -> None:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1))
+        tmp.replace(path)
+
+
     def _event(self, kind: str, **fields) -> None:
         record = {"at": datetime.now(JST).isoformat(), "kind": kind, **fields}
         with self.events_path.open("a") as fh:
@@ -124,113 +443,41 @@ class RealtimeEngine:
         tmp.write_text(json.dumps(self.status, ensure_ascii=False, indent=1))
         tmp.replace(self.status_path)
 
-    # -- guards ------------------------------------------------------------
+    # -- guards / trailing (delegated to SimTrader) ------------------------
     def _daily(self) -> dict:
-        today = datetime.now(JST).date().isoformat()
-        if self.state["daily"].get("date") != today:
-            self.state["daily"] = {"date": today, "realized_pips": 0.0}
-        return self.state["daily"]
+        return self.sim_hayachan.daily()
 
     def entry_block_reason(self, judgment: Judgment | None,
                            market_open: bool,
                            now: datetime | None = None) -> str:
-        now = now or datetime.now(JST)
-        if self.kill_path.exists():
-            return "kill switch ON"
-        if not market_open:
-            return "market closed"
-        if self.no_entry_start_hour <= now.hour < self.no_entry_end_hour:
-            return f"no-entry hours ({self.no_entry_start_hour}:00-" \
-                   f"{self.no_entry_end_hour}:00 JST)"
         if judgment is None:
-            return "no judgment yet"
-        if not judgment.is_actionable:
-            return "judgment is skip"
-        if not judgment.is_fresh(self.judgment_max_age_min):
-            return "judgment stale"
-        if self._daily()["realized_pips"] <= -self.daily_loss_limit_pips:
-            return "daily loss limit reached"
-        return ""
+            return self.sim_hayachan.entry_block_reason(
+                None, False, market_open, now)
+        return self.sim_hayachan.entry_block_reason(
+            judgment.judgment,
+            judgment.is_fresh(self.judgment_max_age_min),
+            market_open, now)
 
-    # -- trailing ----------------------------------------------------------
     def trailing_stop_candidate(self, position: dict,
                                 price: float) -> float | None:
-        """New stop price if the ratchet should move, else None."""
-        entry, direction = position["entry_price"], position["direction"]
-        best = position.get("best_price", entry)
-        if direction == "BUY":
-            best = max(best, price)
-            unreal_pips = (price - entry) / PIP
-            candidate = best - self.trail_pips * PIP
-            current = position["stop_price"]
-            if unreal_pips >= self.trail_pips and candidate > current + PIP:
-                return round(candidate, 3)
-        else:
-            best = min(best, price)
-            unreal_pips = (entry - price) / PIP
-            candidate = best + self.trail_pips * PIP
-            current = position["stop_price"]
-            if unreal_pips >= self.trail_pips and candidate < current - PIP:
-                return round(candidate, 3)
-        position["best_price"] = best
-        return None
+        return self.sim_hayachan.trailing_stop_candidate(position, price)
 
-    # -- Saxo reconciliation ----------------------------------------------
-    def _saxo_position_and_stop(self) -> tuple[dict | None, dict | None]:
-        uic = self.client.resolve_uic(self.instrument)
-        positions = [p for p in self.client.get_positions()
-                     if p["uic"] == uic]
-        orders = [o for o in self.client.get_orders() if o["uic"] == uic]
-        stop_order = next((o for o in orders
-                           if o["order_type"] == "Stop"), None)
-        return (positions[0] if positions else None), stop_order
+    # Back-compat delegates (はやちゃん SIM trader).
+    def _saxo_position_and_stop(self):
+        return self.sim_hayachan._saxo_position_and_stop()
 
-    def _adopt_position(self, saxo_pos: dict, stop_order: dict | None,
-                        price: float) -> None:
-        entry = saxo_pos["entry_price"]
-        direction = saxo_pos["direction"]
-        if stop_order and stop_order.get("price"):
-            stop_price = float(stop_order["price"])
-            stop_order_id = stop_order["order_id"]
-        else:
-            # Position without a stop must not persist: place one now.
-            stop_price = round(entry - self.stop_pips * PIP, 3) \
-                if direction == "BUY" else \
-                round(entry + self.stop_pips * PIP, 3)
-            self._event("stop_missing_repair", direction=direction,
-                        entry_price=entry, stop_price=stop_price)
-            result = self.client.place_stop_order(
-                self.instrument, direction, saxo_pos["size"], stop_price)
-            stop_order_id = result["order_id"]
-        self.state["position"] = {
-            "direction": direction, "quantity": saxo_pos["size"],
-            "entry_price": entry, "stop_price": stop_price,
-            "stop_order_id": stop_order_id,
-            "best_price": max(entry, price) if direction == "BUY"
-                          else min(entry, price),
-            "opened_at": self.state.get("position", {}).get(
-                "opened_at") if self.state.get("position") else
-                datetime.now(JST).isoformat(),
-            "judgment": (self.state.get("position") or {}).get("judgment"),
-        }
-        self.state["pending_entry"] = None
-        self._save_state()
+    def _adopt_position(self, saxo_pos, stop_order, price) -> None:
+        self.sim_hayachan._adopt_position(saxo_pos, stop_order, price)
 
     def _record_exit(self, price: float, reason: str) -> None:
-        position = self.state.get("position")
-        if not position:
-            return
-        entry = position["entry_price"]
-        pips = (price - entry) / PIP if position["direction"] == "BUY" \
-            else (entry - price) / PIP
-        self._daily()["realized_pips"] = round(
-            self._daily()["realized_pips"] + pips, 1)
-        self._event("exit", direction=position["direction"],
-                    entry_price=entry, exit_price=price,
-                    realized_pips=round(pips, 1), reason=reason,
-                    approx=True)
-        self.state["position"] = None
-        self._save_state()
+        self.sim_hayachan._record_exit(price, reason)
+
+    def _enter(self, judgment: Judgment, quote: dict) -> None:
+        self.sim_hayachan.enter(judgment.judgment, quote, meta={
+            "judgment_confidence": judgment.confidence,
+            "headline": judgment.headline,
+            "judgment_updated_at": judgment.updated_at.isoformat()
+            if judgment.updated_at else None})
 
     # -- one loop iteration -------------------------------------------------
     def tick(self) -> dict:
@@ -243,78 +490,38 @@ class RealtimeEngine:
         price = quote.get("mid") or quote.get("bid")
         market_open = bool(quote.get("market_open"))
         self._update_paper_comparison(judgment, quote, market_open, now)
-        saxo_pos, stop_order = self._saxo_position_and_stop()
-
-        # Position disappeared at Saxo (stop hit / closed): record exit.
-        if self.state.get("position") and not saxo_pos:
-            self._record_exit(price, "position closed at Saxo (stop/manual)")
-        # Adopt whatever Saxo says is open (source of truth).
-        if saxo_pos:
-            known = self.state.get("position") or {}
-            if known.get("entry_price") != saxo_pos["entry_price"] \
-                    or known.get("direction") != saxo_pos["direction"]:
-                self._adopt_position(saxo_pos, stop_order, price)
-                self._event("position_adopted",
-                            direction=saxo_pos["direction"],
-                            entry_price=saxo_pos["entry_price"],
-                            stop_price=self.state["position"]["stop_price"])
-            elif stop_order and stop_order.get("price"):
-                self.state["position"]["stop_price"] = float(
-                    stop_order["price"])
-                self.state["position"]["stop_order_id"] = \
-                    stop_order["order_id"]
-
-        position = self.state.get("position")
-        block = ""
-        if position and market_open:
-            # Judgment flip -> close now, cancel leftover stop.
-            if judgment and judgment.is_actionable \
-                    and judgment.is_fresh(self.judgment_max_age_min) \
-                    and judgment.judgment.upper() != position["direction"]:
-                result = self.client.close_position(
-                    instrument=self.instrument)
-                if stop_order:
-                    try:
-                        self.client.cancel_order(stop_order["order_id"])
-                    except SaxoError:
-                        pass
-                self._event("close_on_flip", order_id=result["order_id"],
-                            judgment=judgment.judgment)
-                self._record_exit(price, "judgment flip")
-                position = None
-            else:
-                candidate = self.trailing_stop_candidate(position, price)
-                if candidate is not None and position.get("stop_order_id"):
-                    self.client.update_position(
-                        position["stop_order_id"], stop_level=candidate)
-                    self._event("stop_move", direction=position["direction"],
-                                from_price=position["stop_price"],
-                                to_price=candidate, price=price)
-                    position["stop_price"] = candidate
-                self._save_state()
-        elif not position:
-            block = self.entry_block_reason(judgment, market_open, now)
-            pending = self.state.get("pending_entry")
-            if pending and not saxo_pos and not stop_order:
-                # A previous entry attempt left nothing at Saxo; clear it
-                # after 10 minutes so a fresh judgment can enter again.
-                started = datetime.fromisoformat(pending["at"])
-                if now - started > timedelta(minutes=10):
-                    self.state["pending_entry"] = None
-                    self._save_state()
-                    pending = None
-            if not block and not pending and not saxo_pos \
-                    and not stop_order:
-                self._enter(judgment, quote)
-                position = self.state.get("position")
-            elif not block and (saxo_pos or stop_order or pending):
-                block = "existing position/order (duplicate prevention)"
-
-        unreal = None
-        if position and price:
-            unreal = round(((price - position["entry_price"]) / PIP
-                            if position["direction"] == "BUY"
-                            else (position["entry_price"] - price) / PIP), 1)
+        # はやちゃん judgment -> SIM account 1 (existing behavior).
+        block, position = self.sim_hayachan.tick(
+            judgment.judgment if judgment else None,
+            bool(judgment
+                 and judgment.is_fresh(self.judgment_max_age_min)),
+            quote, market_open, now,
+            meta={"judgment_confidence":
+                  judgment.confidence if judgment else "",
+                  "headline": judgment.headline if judgment else "",
+                  "judgment_updated_at":
+                  judgment.updated_at.isoformat()
+                  if judgment and judgment.updated_at else None})
+        # Legacy AI strategy -> SIM account 2 (when configured).
+        ai_block = ""
+        if self.sim_ai is not None:
+            ai_signal = self.ai_strategy.current_direction(now)
+            ai_fresh = self.ai_strategy._last_refresh_at is not None and \
+                (now - self.ai_strategy._last_refresh_at).total_seconds() \
+                <= self.ai_strategy.interval_sec * 1.5
+            # current_direction already returns skip when stale; keep the
+            # raw direction so the block reason can say "stale".
+            raw = self.ai_strategy.last_signal.get("direction", "skip")
+            ai_block, _ = self.sim_ai.tick(
+                raw if raw in ("buy", "sell") else ai_signal,
+                ai_fresh, quote, market_open, now,
+                meta={"ai_confidence":
+                      self.ai_strategy.last_signal.get("confidence"),
+                      "ai_pattern":
+                      self.ai_strategy.last_signal.get("pattern"),
+                      "ai_reasoning":
+                      self.ai_strategy.last_signal.get("reasoning", "")})
+        unreal = self.sim_hayachan.status(price)["unrealized_pips"]
         self.status = {
             "running": True,
             "updated_at": now.isoformat(),
@@ -338,6 +545,18 @@ class RealtimeEngine:
             "position": ({**position, "unrealized_pips": unreal}
                          if position else None),
             "entry_block_reason": block,
+            "sim": {
+                "hayachan": self.sim_hayachan.status(price),
+                "ai_legacy": (self.sim_ai.status(price)
+                              if self.sim_ai is not None else {
+                                  "enabled": False,
+                                  "disabled_reason":
+                                      "SAXO_AI_CONNECTOR not set",
+                                  "account_id": None, "position": None,
+                                  "unrealized_pips": None,
+                                  "daily_realized_pips": 0.0,
+                                  "entry_block_reason": ai_block}),
+            },
             "comparison": self._comparison_status(price),
             "kill_switch": self.kill_path.exists(),
             "daily_realized_pips": self._daily()["realized_pips"],
@@ -395,36 +614,23 @@ class RealtimeEngine:
                       "fills": "live bid/ask (spread included)"},
         }
 
-    def _enter(self, judgment: Judgment, quote: dict) -> None:
-        direction = judgment.judgment.upper()
-        ref = quote["ask"] if direction == "BUY" else quote["bid"]
-        stop_price = round(ref - self.stop_pips * PIP, 3) \
-            if direction == "BUY" else round(ref + self.stop_pips * PIP, 3)
-        # Record intent before ordering so a crash cannot double-enter.
-        self.state["pending_entry"] = {
-            "at": datetime.now(JST).isoformat(), "direction": direction,
-            "reference_price": ref, "stop_price": stop_price,
-            "judgment_updated_at": judgment.updated_at.isoformat()
-            if judgment.updated_at else None,
-        }
-        self._save_state()
-        result = self.client.open_position(
-            self.instrument, direction, self.quantity,
-            stop_loss=stop_price)  # no take-profit, by design
-        self._event("entry", direction=direction, quantity=self.quantity,
-                    reference_price=ref, stop_price=stop_price,
-                    order_id=result["order_id"],
-                    judgment_confidence=judgment.confidence,
-                    headline=judgment.headline)
-        # Read back from Saxo (source of truth) on the next tick; keep the
-        # pending marker until the position is adopted.
-
     # -- run loop + dashboard ----------------------------------------------
     def run(self, dashboard_port: int = 8765) -> None:
         account = self.client.get_account_info()
+        self.sim_hayachan.account_id = account.get("account_id")
+        ai_account_id = None
+        if self.sim_ai is not None:
+            try:
+                ai_account = self.ai_client.get_account_info()
+                ai_account_id = ai_account.get("account_id")
+                self.sim_ai.account_id = ai_account_id
+            except Exception as exc:
+                self._event("ai_sim_account_error", error=str(exc)[:300])
         self._event("engine_start", environment=self.client.environment,
                     account_currency=account.get("currency"),
-                    balance=account.get("balance"))
+                    balance=account.get("balance"),
+                    ai_sim_enabled=self.sim_ai is not None,
+                    ai_account_id=ai_account_id)
         server = self._start_dashboard(dashboard_port)
         backoff = self.price_poll_sec
         while not self._stop.is_set():
@@ -515,6 +721,10 @@ th:first-child,td:first-child{text-align:left}</style></head><body>
 <th>建玉</th><th>含みpips</th><th>累計pips</th><th>累計円</th>
 <th>勝率</th><th>PF</th><th>最大DD</th><th>取引数</th></tr></thead>
 <tbody id="comparison"></tbody></table><small id="aiSignal"></small></div>
+<div class="card"><div>Saxo SIM実注文（口座別）</div><table><thead><tr>
+<th>戦略/口座</th><th>建玉</th><th>ストップ</th><th>含みpips</th>
+<th>本日確定pips</th><th>新規不可理由</th></tr></thead>
+<tbody id="sim"></tbody></table></div>
 <div class="card"><div>はやちゃん判断（監督基準モニター）</div>
 <div class="big" id="judgment">-</div><div id="headline"></div>
 <small id="judgeAge"></small><ul id="reasons"></ul></div>
@@ -548,6 +758,14 @@ async function refresh(){
   s.entry_block_reason:'';
  daily.textContent=s.daily_realized_pips;
  kill.textContent=s.kill_switch?'⛔ 停止中':'';
+ const simRow=(name,e)=>{e=e||{};const p=e.position;
+  return `<tr><td>${name}${e.account_id?' ('+e.account_id+')':''}</td>`+
+  `<td>${e.enabled===false?'無効':(p?p.direction+' '+p.quantity+'通貨 建値'+p.entry_price:'なし')}</td>`+
+  `<td>${p?p.stop_price:'-'}</td><td>${e.unrealized_pips??'-'}</td>`+
+  `<td>${e.daily_realized_pips??'-'}</td>`+
+  `<td>${e.enabled===false?(e.disabled_reason||''): (e.entry_block_reason||'')}</td></tr>`};
+ sim.innerHTML=simRow('はやちゃん判断',(s.sim||{}).hayachan)+
+  simRow('従来AI戦略',(s.sim||{}).ai_legacy);
  const cmp=s.comparison||{};
  const sigJa={buy:'買い',sell:'売り',skip:'見送り'};
  const row=(name,entry,sig)=>{const st=(entry||{}).stats||{};
