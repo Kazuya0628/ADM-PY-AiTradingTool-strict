@@ -2,7 +2,7 @@
 # AI FX Trading Tool - Configuration (DESIGN-001 v1.3)
 # ============================================
 # Based on AI Sennin's methodology
-# Data Source: OANDA v20 API (Practice Account)
+# Broker: Saxo Bank OpenAPI (SIM by default; live is explicit opt-in)
 # Secret keys are in .env (never in this file)
 
 # ============================================
@@ -19,16 +19,30 @@ app:
 # Broker Settings
 # ============================================
 broker:
-  provider: "oanda"
-  environment: "practice"
-  account_id_env: "OANDA_ACCOUNT_ID"
-  token_env: "OANDA_API_TOKEN"
+  provider: "saxo"
+  environment: "sim"          # sim (virtual funds) / live (real money, opt-in)
+  auth_env: "SAXO_AUTH"       # muse / oauth / token
+
+# Realtime auto-trading (supervisor-monitor はやちゃん judgment -> Saxo)
+realtime:
+  instrument: "USD_JPY"
+  quantity_units: 1000
+  stop_loss_pips: 30          # mandatory related stop; never enter without
+  take_profit: null           # no preset TP; trailing stop instead
+  trail_pips: 30              # +30 -> breakeven, +60 -> lock +30, then trail
+  max_open_positions: 1
+  daily_loss_limit_pips: 60
+  no_entry_hours_jst: [0, 7]  # no new entry 00:00-07:00 JST
+  judgment_max_age_minutes: 90
+  price_poll_seconds: 5
+  judgment_poll_seconds: 30
+  dashboard_port: 8765
 
 # ============================================
 # Data Source Settings
 # ============================================
 data:
-  primary_source: "oanda"
+  primary_source: "saxo"
   backup_source: "twelvedata"
   warmup_bars:
     day: 300
@@ -44,12 +58,7 @@ data:
 #       All instrument metadata is fetched from OANDA API.
 pairs:
   active:
-    - "USD_JPY"
-    - "EUR_USD"
-    - "GBP_JPY"
-    - "EUR_JPY"
-    - "GBP_USD"
-    - "CHF_JPY"
+    - "USD_JPY"   # supervisor-criteria monitor covers USD/JPY only
   registered:
     - "AUD_USD"
 

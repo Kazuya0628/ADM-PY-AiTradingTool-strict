@@ -1,5 +1,5 @@
 [Unit]
-Description=AI FX Trading Bot - Paper Trading Daemon
+Description=AI FX Trading - Saxo realtime auto-trading (supervisor-monitor judgment)
 After=network-online.target
 Wants=network-online.target
 
@@ -7,9 +7,9 @@ Wants=network-online.target
 Type=simple
 User=%i
 WorkingDirectory=/opt/ai-fx-bot
-ExecStart=/opt/ai-fx-bot/venv/bin/python main.py
+ExecStart=/usr/bin/python3 main.py --realtime
 Restart=always
-RestartSec=30
+RestartSec=10
 
 # Environment
 EnvironmentFile=/opt/ai-fx-bot/.env

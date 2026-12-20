@@ -1,16 +1,14 @@
-"""Trading strategy modules."""
+"""Trading strategy modules.
 
-from src.strategies.ai_analyzer import AIChartAnalyzer
-from src.strategies.pattern_detector import (
-    PatternDetector,
-    PatternSignal,
-    PatternType,
-    SignalDirection,
-)
-from src.strategies.strategy_engine import StrategyEngine, TradeSignal
-from src.strategies.ma_cross import MovingAverageCrossStrategy
+The supervisor-judgment feed is standard-library only (realtime engine);
+legacy AI/pattern strategies are imported lazily.
+"""
+
+from src.strategies.supervisor_judgment import Judgment, JudgmentFeed
 
 __all__ = [
+    "Judgment",
+    "JudgmentFeed",
     "AIChartAnalyzer",
     "PatternDetector",
     "PatternSignal",
@@ -20,3 +18,21 @@ __all__ = [
     "TradeSignal",
     "MovingAverageCrossStrategy",
 ]
+
+_LAZY = {
+    "AIChartAnalyzer": "src.strategies.ai_analyzer",
+    "PatternDetector": "src.strategies.pattern_detector",
+    "PatternSignal": "src.strategies.pattern_detector",
+    "PatternType": "src.strategies.pattern_detector",
+    "SignalDirection": "src.strategies.pattern_detector",
+    "StrategyEngine": "src.strategies.strategy_engine",
+    "TradeSignal": "src.strategies.strategy_engine",
+    "MovingAverageCrossStrategy": "src.strategies.ma_cross",
+}
+
+
+def __getattr__(name: str):
+    if name in _LAZY:
+        import importlib
+        return getattr(importlib.import_module(_LAZY[name]), name)
+    raise AttributeError(name)
