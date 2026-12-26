@@ -284,7 +284,12 @@ def test_get_orders_maps_open_order_type():
     # invisible, so daily repair kept placing duplicate stops
     # (11 working sell stops on the hayachan SIM account).
     def transport(method, url, body, headers):
-        if url.endswith("/port/v1/orders/me"):
+        # get_orders() now sends AccountKey as a query and resolves the
+        # account key first (review F15), so match by path substring
+        # and answer accounts/me.
+        if "/port/v1/accounts/me" in url:
+            return 200, {"Data": [{"AccountKey": "KEY", "AccountId": "1"}]}
+        if "/port/v1/orders/me" in url:
             return 200, {"Data": [{
                 "OrderId": "5042739471", "BuySell": "Sell",
                 "OpenOrderType": "Stop", "Price": 161.736,

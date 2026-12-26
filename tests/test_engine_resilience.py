@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -48,6 +48,69 @@ def make_flaky_engine(tmp_path, judgment="buy", ai_direction="buy"):
     engine.ai_client = flaky_ai
     engine.sim_ai.client = flaky_ai
     return engine, client, flaky_ai
+
+
+def use_client(engine, client):
+    """Swap the hayachan-side fake everywhere the engine holds it."""
+    engine.client = client
+    engine.sim_hayachan.client = client
+    engine.ai_strategy.client = client
+
+
+class StopVanishClient(FakeSimClient):
+    """Hides the stop from get_orders (stop vanishes mid-day)."""
+
+    def __init__(self, account_id="111"):
+        super().__init__(account_id)
+        self.hide_stop = False
+
+    def get_orders(self):
+        if self.hide_stop:
+            return []
+        return super().get_orders()
+
+
+class ConflictStopClient(StopVanishClient):
+    """place_stop_order always answers 409 (stop exists, unlisted)."""
+
+    def place_stop_order(self, instrument, direction, size, stop_price):
+        raise SaxoError("POST /trade/v1/orders -> HTTP 409: Conflict")
+
+
+class PatchFailClient(FakeSimClient):
+    """Trailing stop-move PATCH always fails."""
+
+    def __init__(self, account_id="111"):
+        super().__init__(account_id)
+        self.update_calls = 0
+
+    def update_position(self, order_id, stop_level=None):
+        self.update_calls += 1
+        raise SaxoError("PATCH /trade/v1/orders -> HTTP 500: Server Error")
+
+
+class AccountFailClient(FakeSimClient):
+    """get_account_info fails (startup 401)."""
+
+    def get_account_info(self):
+        raise SaxoError("GET /port/v1/accounts/me -> HTTP 401: "
+                        "Unauthorized")
+
+
+class TwoPositionClient(FakeSimClient):
+    """Lists an extra same-uic position BEFORE the managed one."""
+
+    def __init__(self, account_id="111"):
+        super().__init__(account_id)
+        self.extra_position = None
+
+    def get_positions(self):
+        out = []
+        if self.extra_position:
+            out.append(dict(self.extra_position))
+        if self.position:
+            out.append({**self.position, "position_id": "P1"})
+        return out
 
 
 def test_ai_401_does_not_halt_hayachan_or_paper(tmp_path):
@@ -158,3 +221,208 @@ def test_quote_failure_without_last_price(tmp_path):
     assert status["sim"]["hayachan"]["enabled"] is True
     assert status["comparison"]["team"]["stats"] is not None
     assert not client.entries and not ai_client.entries
+
+
+def test_judgment_history_appends_once_per_updated_at(tmp_path):
+    engine, _, _ = make_engine(tmp_path, judgment="skip")
+    engine.judgment_poll_sec = 0  # re-poll the feed every tick
+    feed_file = tmp_path / "judgment.json"
+    feed_file.write_text(json.dumps({
+        "judgment": "skip", "confidence": "中", "headline": "h1",
+        "reasons": ["r1"], "cautions": ["c1"], "invalidation": ["inv1"],
+        "updatedAt": "2026-12-26T01:00:00+00:00"}))
+    engine.tick()
+    hist = engine.judgment_history_path
+    lines = hist.read_text().splitlines()
+    assert len(lines) == 1
+    rec = json.loads(lines[0])
+    assert rec["judgment"] == "skip"
+    assert rec["invalidation"] == ["inv1"]
+    assert rec["reasons"] == ["r1"]
+    assert rec["updated_at"] == "2026-12-26T01:00:00+00:00"
+    assert rec["at"]
+    engine.tick()  # same updated_at re-read: no second line
+    assert len(hist.read_text().splitlines()) == 1
+    feed_file.write_text(json.dumps({
+        "judgment": "buy", "confidence": "高", "headline": "h2",
+        "reasons": ["r2"], "cautions": [], "invalidation": ["inv2"],
+        "updatedAt": "2026-12-26T02:00:00+00:00"}))
+    engine.tick()  # new updated_at: second line appended
+    lines = hist.read_text().splitlines()
+    assert len(lines) == 2
+    assert json.loads(lines[1])["invalidation"] == ["inv2"]
+
+
+def test_entry_event_and_signal_meta_carry_judgment_fields(tmp_path):
+    engine, client, _ = make_engine(tmp_path, judgment="buy")
+    feed_file = tmp_path / "judgment.json"
+    feed_file.write_text(json.dumps({
+        "judgment": "buy", "confidence": "高", "headline": "test",
+        "reasons": ["r1", "r2"], "cautions": ["c1"],
+        "invalidation": ["inv1", "inv2"],
+        "updatedAt": datetime.now(timezone.utc).isoformat()}))
+    engine.tick()  # enter
+    events = [json.loads(x) for x in
+              (tmp_path / "data" / "realtime-events.jsonl")
+              .read_text().splitlines()]
+    entry = next(e for e in events
+                 if e["kind"] == "entry" and e["strategy"] == "hayachan")
+    assert entry["judgment_reasons"] == ["r1", "r2"]
+    assert entry["judgment_cautions"] == ["c1"]
+    assert entry["judgment_invalidation"] == ["inv1", "inv2"]
+    engine.tick()  # adopt: judgment meta survives into signal_meta
+    meta = engine.state["position"]["signal_meta"]
+    assert meta["judgment_invalidation"] == ["inv1", "inv2"]
+    assert meta["judgment_reasons"] == ["r1", "r2"]
+    assert meta["judgment_cautions"] == ["c1"]
+
+
+def test_status_judgment_invalidation_and_guard_keys(tmp_path, monkeypatch):
+    monkeypatch.delenv("CRITERIA_STATE_FILE", raising=False)
+    monkeypatch.delenv("JUDGMENT_FILE", raising=False)
+    engine, _, _ = make_engine(tmp_path)
+    feed_file = tmp_path / "judgment.json"
+    feed_file.write_text(json.dumps({
+        "judgment": "skip", "confidence": "中", "headline": "h",
+        "reasons": ["r"], "cautions": ["c"], "invalidation": ["inv"],
+        "updatedAt": datetime.now(timezone.utc).isoformat()}))
+    status = engine.tick()
+    assert status["judgment"]["invalidation"] == ["inv"]
+    assert status["event_flags"] == []   # no criteria-state file
+    assert status["event_block"] == ""
+    assert status["multiple_positions"] is False
+
+
+def test_event_guard_blocks_only_on_event_day(tmp_path, monkeypatch):
+    guard = tmp_path / "criteria-state.json"
+    monkeypatch.setenv("CRITERIA_STATE_FILE", str(guard))
+    monkeypatch.delenv("JUDGMENT_FILE", raising=False)
+    # 1 day before the event: new entries blocked.
+    guard.write_text(json.dumps(
+        {"eventFlags": ["次は米雇用統計（12月分・予定）まで1日"]}))
+    engine, client, _ = make_engine(tmp_path / "day1", judgment="buy")
+    status = engine.tick()
+    assert not client.entries
+    expected = "event guard: 次は米雇用統計（12月分・予定）まで1日"
+    assert status["event_block"] == expected
+    assert status["sim"]["hayachan"]["entry_block_reason"] == expected
+    # 13 days out + seasonal flags: surfaced but not blocking.
+    guard.write_text(json.dumps({"eventFlags": [
+        "次は米雇用統計（12月分・予定）まで13日",
+        "四半期末接近：控える時期",
+        "12月（年末で控える時期）：控える時期"]}))
+    status = engine.tick()
+    assert client.entries == [("BUY", 1000, 161.505)]
+    assert status["event_block"] == ""
+    assert len(status["event_flags"]) == 3
+    # No criteria-state file at all: no block.
+    monkeypatch.setenv("CRITERIA_STATE_FILE",
+                       str(tmp_path / "missing.json"))
+    engine2, client2, _ = make_engine(tmp_path / "nofile", judgment="buy")
+    status2 = engine2.tick()
+    assert client2.entries == [("BUY", 1000, 161.505)]
+    assert status2["event_block"] == ""
+    assert status2["event_flags"] == []
+
+
+def test_stop_missing_repair_readopts_after_interval(tmp_path):
+    engine, _, _ = make_engine(tmp_path, judgment="buy", ai_direction="skip")
+    client = StopVanishClient("10000001")
+    use_client(engine, client)
+    engine.tick()   # enter
+    engine.tick()   # adopt with the listed stop
+    assert engine.state["position"]["stop_order_id"] == "S1"
+    client.hide_stop = True
+    # Pin the daily 07:15 check to "already done today" so only the
+    # new interval repair can fire.
+    engine.state["position"]["stop_checked_date"] = \
+        datetime.now(JST).date().isoformat()
+    engine.sim_hayachan.stop_repair_retry_sec = 3600
+    engine.tick()   # stop gone: timer recorded, repair not due yet
+    assert not client.repaired
+    assert engine.state["position"]["stop_missing_since"]
+    engine.sim_hayachan.stop_repair_retry_sec = 0
+    engine.tick()   # elapsed (now - since) -> re-adopt via repair
+    assert len(client.repaired) == 1
+    assert engine.state["position"]["stop_order_id"] == "S2"
+
+
+def test_multiple_positions_warn_once_block_entry_keep_known(tmp_path):
+    engine, _, _ = make_engine(tmp_path, judgment="buy", ai_direction="skip")
+    client = TwoPositionClient("10000001")
+    use_client(engine, client)
+    engine.tick()   # enter (single position)
+    engine.tick()   # adopt -> known position_id P1
+    assert engine.state["position"]["position_id"] == "P1"
+    client.extra_position = {"uic": 42, "direction": "SELL", "size": 1000,
+                             "entry_price": 161.00, "position_id": "P2"}
+    status = engine.tick()  # extra listed first: known P1 stays managed
+    assert status["multiple_positions"] is True
+    assert engine.state["position"]["position_id"] == "P1"
+    assert engine.sim_hayachan.entry_block_reason("buy", True, True) == \
+        "multiple positions on instrument"
+    engine.tick()
+    engine.tick()   # warning fires only once despite consecutive ticks
+    events = [json.loads(x) for x in
+              (tmp_path / "data" / "realtime-events.jsonl")
+              .read_text().splitlines()]
+    warns = [e for e in events
+             if e["kind"] == "multiple_positions_warning"]
+    assert len(warns) == 1
+    assert warns[0]["count"] == 2
+
+
+def test_trailing_patch_failure_recorded_once_per_backoff(tmp_path):
+    engine, _, _ = make_engine(tmp_path, judgment="buy", ai_direction="skip")
+    client = PatchFailClient("10000001")
+    use_client(engine, client)
+    engine.tick()
+    engine.tick()
+    client.price = 162.20   # +39.5 pips -> trailing candidate fires
+    status = engine.tick()  # PATCH fails: isolated to this trader
+    assert client.update_calls == 1
+    assert "500" in engine.sim_hayachan.error
+    assert engine.sim_hayachan._backoff_until is not None
+    assert status["sim"]["hayachan"]["next_retry_at"]
+    assert "saxo" in status["sim"]["hayachan"]["entry_block_reason"]
+    # Ratchet not applied on failure.
+    assert engine.state["position"]["stop_price"] == 161.505
+    engine.tick()   # backoff active: no second PATCH call
+    assert client.update_calls == 1
+
+
+def test_stop_repair_409_keeps_known_stop_order_id(tmp_path):
+    engine, _, _ = make_engine(tmp_path, judgment="buy", ai_direction="skip")
+    client = ConflictStopClient("10000001")
+    use_client(engine, client)
+    engine.tick()
+    engine.tick()
+    assert engine.state["position"]["stop_order_id"] == "S1"
+    client.hide_stop = True
+    # Backdate the missing-stop timer: interval repair due now.
+    engine.state["position"]["stop_missing_since"] = (
+        datetime.now(JST) - timedelta(seconds=3600)).isoformat()
+    engine.tick()
+    events = [json.loads(x) for x in
+              (tmp_path / "data" / "realtime-events.jsonl")
+              .read_text().splitlines()]
+    assert "stop_repair_conflict_existing" in [e["kind"] for e in events]
+    assert engine.state["position"]["stop_order_id"] == "S1"  # kept
+
+
+def test_status_flags_approx_pips_source(tmp_path):
+    engine, _, _ = make_engine(tmp_path)
+    status = engine.tick()
+    sim = status["sim"]["hayachan"]
+    assert sim["cumulative_realized_pips_approx"] is True
+    assert sim["pips_source"] == "engine-approx"
+
+
+def test_startup_account_failure_does_not_raise(tmp_path):
+    engine, _, _ = make_engine(tmp_path)
+    engine.client = AccountFailClient("10000001")
+    account, error = engine._fetch_startup_account()
+    assert account == {}
+    assert error.startswith("SaxoError:")
+    assert "401" in error
+    assert len(error) <= 300
