@@ -43,7 +43,18 @@ def load_env() -> dict[str, str]:
 
     env_vars = {
         # Data source selection
-        "DATA_SOURCE": os.getenv("DATA_SOURCE", "twelvedata"),
+        "DATA_SOURCE": os.getenv("DATA_SOURCE", "saxo"),
+        # Saxo Bank OpenAPI (default broker since 2026-12-20)
+        "SAXO_ENV": os.getenv("SAXO_ENV", "sim"),
+        "SAXO_AUTH": os.getenv("SAXO_AUTH", "muse"),
+        "SAXO_MUSE_CONNECTOR": os.getenv("SAXO_MUSE_CONNECTOR", ""),
+        "SAXO_APP_KEY": os.getenv("SAXO_APP_KEY", ""),
+        "SAXO_APP_SECRET": os.getenv("SAXO_APP_SECRET", ""),
+        "SAXO_REFRESH_TOKEN": os.getenv("SAXO_REFRESH_TOKEN", ""),
+        "SAXO_ACCESS_TOKEN": os.getenv("SAXO_ACCESS_TOKEN", ""),
+        "SAXO_TOKEN_FILE": os.getenv("SAXO_TOKEN_FILE", ""),
+        "JUDGMENT_FILE": os.getenv("JUDGMENT_FILE", ""),
+        "JUDGMENT_URL": os.getenv("JUDGMENT_URL", ""),
         # Twelve Data
         "TWELVEDATA_API_KEY": os.getenv("TWELVEDATA_API_KEY", ""),
         # OANDA (for future use)
@@ -68,6 +79,12 @@ def load_env() -> dict[str, str]:
     if data_source == "twelvedata":
         if not env_vars["TWELVEDATA_API_KEY"]:
             logger.warning("Missing environment variable: TWELVEDATA_API_KEY")
+    elif data_source == "saxo":
+        if env_vars["SAXO_AUTH"] == "oauth":
+            missing = [k for k in ["SAXO_APP_KEY", "SAXO_APP_SECRET",
+                                   "SAXO_REFRESH_TOKEN"] if not env_vars[k]]
+            if missing:
+                logger.warning(f"Missing environment variables: {missing}")
     elif data_source == "oanda":
         missing = [k for k in ["OANDA_API_TOKEN", "OANDA_ACCOUNT_ID"] if not env_vars[k]]
         if missing:
@@ -83,11 +100,15 @@ def create_broker(env: dict[str, str]) -> Any:
         env: Environment variables dictionary.
 
     Returns:
-        Broker client instance (TwelveDataClient or OandaClient).
+        Broker client instance (SaxoClient by default; legacy
+        TwelveDataClient / OandaClient still selectable).
     """
-    data_source = env.get("DATA_SOURCE", "twelvedata")
+    data_source = env.get("DATA_SOURCE", "saxo")
 
-    if data_source == "oanda":
+    if data_source == "saxo":
+        from src.brokers.saxo_client import SaxoClient
+        return SaxoClient.from_env(env)
+    elif data_source == "oanda":
         from src.brokers.oanda_client import OandaClient
         return OandaClient(
             api_token=env["OANDA_API_TOKEN"],
@@ -120,7 +141,7 @@ class TradingConfig:
 
     @property
     def data_source(self) -> str:
-        return self.env.get("DATA_SOURCE", "twelvedata")
+        return self.env.get("DATA_SOURCE", "saxo")
 
     @property
     def trading(self) -> dict[str, Any]:

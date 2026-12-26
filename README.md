@@ -16,6 +16,47 @@
 <!-- SECTION:PROJECT_CUSTOM_START (プロジェクト個別領域：案件ごとに自由に編集) -->
 ## プロジェクト概要
 
-（概要は次回作業時に記録する）
+ドル円「監督基準モニター」のはやちゃん判断（ユーちぇる監督の基準8項目＋
+テクニカル・タイミング分析）で、Saxo Bank OpenAPIへリアルタイムに
+自動売買するアプリ（2026-12-20にOANDA/Twelve Data接続から切替）。
+
+- **常時稼働**: `python main.py --realtime`（標準ライブラリのみ）。
+  Saxo価格を5秒間隔、判断を30秒間隔で監視し、買い/売り判断で即エントリー。
+- **ルール**: ドル円1,000通貨・最大1建玉・損切り30pips必須（関連ストップ注文）・
+  利確は事前に置かずトレーリング（+30pipsで建値、+60で+30ロック、以降30pips追随、
+  逆行方向へは動かさない）・判断反転で決済・SIMは0〜7時JSTも新規可
+  （本番liveは0〜7時新規なしを維持）・
+  判断が90分より古ければ入らない・日次損失60pipsで新規停止・キルスイッチ付き。
+- **接続**: 既定はSaxo SIM（デモ・仮想資金）。本番（live）は
+  `SAXO_ENV=live` に加え `SAXO_LIVE_CONFIRM` の明示設定が無いと起動しない。
+  認証は Museコネクタ（VM運用）/ OAuthリフレッシュトークン（自前サーバー）/
+  アクセストークン の3方式（`.env.example`参照）。
+- **判断フィード**: `JUDGMENT_FILE`（監督基準モニターの
+  gethayachananalysisを1時間ごとに書き出したJSON）または `JUDGMENT_URL`。
+- **ダッシュボード**: 起動中 `http://127.0.0.1:8765/` に価格・判断・建玉・
+  ストップ・イベント・キルスイッチをリアルタイム表示。
+- **ドル円専用**: `INSTRUMENT`（旧 `TRADE_INSTRUMENT`）にUSD_JPY以外を
+  設定すると起動を拒否する。
+- **戦略比較（ペーパー）**: はやちゃん判断と従来AI戦略（Geminiチャート
+  分析、1時間ごと・確度55%以上で採用）が、同一のSaxoリアルタイム価格・
+  同一ルール（1,000通貨・損切り30pips・利確なしトレーリング・判断反転で
+  決済・日次損失60pipsで新規停止）でペーパー建玉を運用し、ダッシュ
+  ボードに累計pips/円・勝率・PF・最大DD・取引数を並べて表示する。
+  約定は実bid/ask（スプレッド込み）。はやちゃん判断は従来どおりSaxo SIM
+  への実注文も継続し、従来AI戦略も `SAXO_AI_CONNECTOR`（2つ目のSIM
+  口座のMuseコネクタ）を設定すると同一ルールでその口座へ実注文する
+  （未設定時はペーパーのみ）。ペーパー比較は公平比較のため併走する。Gemini認証は Museコネクタ（`GEMINI_AUTH=muse`、
+  既定）または `GEMINI_API_KEY`。Google AI Proのサブスク枠はAPI利用を
+  含まない。
+- **第3戦略（AIチーム判断・ペーパーのみ）**: AIチーム運用ボードへ
+  `scripts/team_analysis_request.py` が生成するドル円H1要約タスクを登録し、
+  チームのJSON回答（buy/sell/skip・確度・根拠）を同スクリプト `--parse` で
+  `TEAM_JUDGMENT_FILE`（既定 `<REALTIME_DATA_DIR>/team-judgment.json`）へ
+  書き出す。エンジンは同一ルールでペーパー建玉のみ運用し（SIM実注文なし）、
+  判断が6時間（`TEAM_JUDGMENT_MAX_AGE_MIN`）より古い／ファイルが無い場合は
+  見送りとして理由をダッシュボードに表示する。Gemini戦略は継続。
+- **旧モード**: Gemini分析＋ペーパートレードは `DATA_SOURCE=oanda|twelvedata`
+  で従来どおり（`python main.py`）。
+- **テスト**: `pytest tests/test_saxo_realtime.py tests/test_dual_strategy.py tests/test_ai_sim_trading.py tests/test_team_strategy.py`
 > 命名規則の例外: 既存リポジトリ名 `ai-trading-tool` は改名しない（デプロイ・リンク破壊回避）。公開範囲も所有者の決定を維持する。
 <!-- SECTION:PROJECT_CUSTOM_END -->

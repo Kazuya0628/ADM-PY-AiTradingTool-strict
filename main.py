@@ -21,14 +21,18 @@ from pathlib import Path
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent))
 
-from src.trading_bot import TradingBot
-from loguru import logger
+try:
+    from loguru import logger
+except ImportError:  # realtime mode is stdlib-only
+    import logging
+    logger = logging.getLogger(__name__)  # type: ignore[assignment]
 
 
 def main() -> None:
     """Main entry point for the AI FX Trading Tool."""
     parser = argparse.ArgumentParser(
-        description="AI FX Trading Tool - OANDA Market Data + Paper Trading",
+        description="AI FX Trading Tool - Saxo realtime auto-trading "
+        "(supervisor-monitor judgment) + legacy paper mode",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -91,6 +95,11 @@ Examples:
         help="Run analysis for all active pairs and send Gemini results to LINE immediately",
     )
     parser.add_argument(
+        "--realtime", action="store_true",
+        help="Run the realtime Saxo auto-trading engine "
+             "(supervisor-monitor judgment, trailing stop, dashboard)",
+    )
+    parser.add_argument(
         "--trade-once", action="store_true",
         help="Run one trading cycle immediately (analyze + execute trades if signals found)",
     )
@@ -100,7 +109,14 @@ Examples:
     # Handle --epic alias
     instrument = args.instrument or args.epic
 
-    # Initialize bot
+    if args.realtime:
+        from src.realtime_engine import main as realtime_main
+        realtime_main()
+        return
+
+    # Initialize bot (legacy paper mode; heavy deps imported lazily so
+    # --realtime stays standard-library only)
+    from src.trading_bot import TradingBot
     bot = TradingBot(config_path=args.config)
 
     # Execute mode
@@ -121,7 +137,7 @@ Examples:
         bot.start()
 
 
-def _show_status(bot: TradingBot) -> None:
+def _show_status(bot) -> None:
     """Show account status."""
     if not bot.broker.connect():
         logger.error("Failed to connect to OANDA")
@@ -152,7 +168,7 @@ def _show_status(bot: TradingBot) -> None:
 
 
 def _run_backtest(
-    bot: TradingBot,
+    bot,
     instrument: str | None,
     resolution: str,
     csv_path: str | None = None,
@@ -218,7 +234,7 @@ def _run_backtest(
     bot.broker.disconnect()
 
 
-def _fix_sltp(bot: TradingBot) -> None:
+def _fix_sltp(bot) -> None:
     """Recalculate and apply corrected SL/TP to all open positions."""
     if not bot.broker.connect():
         logger.error("Failed to connect to broker")
@@ -255,7 +271,7 @@ def _fix_sltp(bot: TradingBot) -> None:
     bot.broker.disconnect()
 
 
-def _analyze_pair(bot: TradingBot, instrument: str) -> None:
+def _analyze_pair(bot, instrument: str) -> None:
     """Analyze a specific currency pair."""
     if not bot.broker.connect():
         logger.error("Failed to connect to OANDA")
