@@ -33,6 +33,23 @@
 <!-- SECTION:PROJECT_CUSTOM_START (プロジェクト個別領域：案件ごとに自由に編集) -->
 ## プロジェクト個別設計
 
-- 採用技術: Python
-- 構成・データフロー・障害時の復旧手順は次回作業時にここへ記録する。
+- 採用技術: Python（リアルタイム経路は標準ライブラリのみ）
+- 構成（2026-12-20 Saxo切替）:
+  - `src/brokers/saxo_client.py`: Saxo OpenAPIクライアント（SIM既定、
+    liveは明示確認必須）。認証はMuseコネクタ代理／OAuth更新／トークン。
+    エントリーは損切り関連注文なしでは発注できない。
+  - `src/strategies/supervisor_judgment.py`: 監督基準モニターの
+    はやちゃん判断JSON（ファイル/URL）の取り込みと鮮度判定。
+  - `src/realtime_engine.py`: 常時稼働エンジン。価格5秒・判断30秒ポーリング、
+    エントリー／トレーリング／判断反転決済、状態・イベント・ステータスの
+    永続化（`data/realtime-*.json*`）、ローカルダッシュボード（127.0.0.1:8765）。
+- データフロー: 監督基準モニター（1時間ごと更新）→ 判断JSON →
+  エンジン（鮮度・時間帯・損失上限・重複をガード）→ Saxo発注 →
+  Saxo建玉/注文を正として毎tick照合（再起動時は建玉を引き継ぐ。
+  ストップ無し建玉は検出次第ストップを補完）。
+- 障害時の復旧: プロセスはsystemd（`deploy/ai-fx-bot.service`）で再起動。
+  発注前にpending意図を記録し、クラッシュ後の二重エントリーを防ぐ。
+  キルスイッチは `data/KILL` ファイル（ダッシュボードからも操作可）で
+  新規のみ停止（建玉のトレーリングは継続）。切り戻しは
+  `DATA_SOURCE=oanda|twelvedata` で旧ペーパーモードへ戻す。
 <!-- SECTION:PROJECT_CUSTOM_END -->
