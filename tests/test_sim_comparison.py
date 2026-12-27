@@ -15,7 +15,7 @@ from src.realtime_engine import SimTrader
 
 
 class FakeClient:
-    account_id = "23092093"
+    account_id = "10000001"
 
     def __init__(self):
         self.info_calls = 0
@@ -25,7 +25,7 @@ class FakeClient:
         self.info_calls += 1
         if self.fail:
             raise RuntimeError("boom")
-        return {"account_id": "23092093", "balance": 1_000_100.0,
+        return {"account_id": "10000001", "balance": 1_000_100.0,
                 "nav": 1_000_120.0, "currency": "EUR"}
 
 

@@ -139,15 +139,17 @@ def test_engine_status_chart_and_fetch_throttling(tmp_path):
     assert len(chart["candles"]) == 100
     assert chart["indicators"]["sma20"] is not None
     assert "error" not in chart
-    assert client.history_calls == [("USD_JPY", "HOUR", 200)]
+    hour_calls = [c for c in client.history_calls if c[1] == "HOUR"]
+    assert hour_calls == [("USD_JPY", "HOUR", 200)]
     # Immediate second tick: throttled, cached payload reused.
     status2 = engine.tick()
-    assert len(client.history_calls) == 1
+    assert [c for c in client.history_calls if c[1] == "HOUR"] == hour_calls
     assert status2["chart"]["updated_at"] == chart["updated_at"]
     # After the poll interval a fresh fetch happens.
     engine._chart_attempt_at -= timedelta(seconds=61)
     engine.tick()
-    assert len(client.history_calls) == 2
+    assert len([c for c in client.history_calls
+                if c[1] == "HOUR"]) == 2
     # Status file on disk carries the chart too.
     on_disk = json.loads(
         (tmp_path / "data" / "realtime-status.json").read_text())

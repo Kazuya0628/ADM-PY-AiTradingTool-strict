@@ -32,7 +32,7 @@ realtime:
   trail_pips: 30              # +30 -> breakeven, +60 -> lock +30, then trail
   max_open_positions: 1
   daily_loss_limit_pips: 60
-  no_entry_hours_jst: [0, 7]  # no new entry 00:00-07:00 JST
+  no_entry_hours_jst: [0, 0]  # SIM: entries allowed 00:00-07:00 JST too (2026-12-21); live default stays [0, 7]
   judgment_max_age_minutes: 90
   price_poll_seconds: 5
   judgment_poll_seconds: 30

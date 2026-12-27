@@ -13,7 +13,10 @@ Runs continuously (systemd service / `python main.py --realtime`):
     event log / kill switch).
 
 Guards (same trial rules the owner approved for Saxo SIM):
-  max 1 position, 1,000 units, stop 30pips, no entry 00:00-07:00 JST,
+  max 1 position, 1,000 units, stop 30pips, no-entry hours
+  00:00-07:00 JST on live only (SIM may enter around the clock,
+  owner instruction 2026-12-21; NO_ENTRY_START_HOUR /
+  NO_ENTRY_END_HOUR override either way),
   no entry on a stale judgment (>90 min), daily loss limit 60pips,
   kill-switch file blocks new entries, duplicate-entry prevention via
   Saxo position/order read-back before every order.
@@ -44,6 +47,16 @@ PIP = 0.01  # USD/JPY 1 pip = 0.01 yen
 CHART_POLL_SEC = 60  # H1 candle fetch throttle for the dashboard chart
 CHART_CANDLES_FETCH = 200
 CHART_CANDLES_SHOWN = 100
+SUPERVISOR_POLL_SEC = 900  # D1 fetch throttle (supervisor technicals)
+SUPERVISOR_CANDLES_FETCH = 260
+D1_CHART_CANDLES_SHOWN = 100  # daily candles shown on the dashboard
+AUTH_ERROR_BACKOFF_SEC = 60  # retry Saxo calls at most this often on 401
+
+
+def _is_auth_error(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return "401" in text or "403" in text or "unauthorized" in text \
+        or "forbidden" in text
 
 
 # -- chart technicals (pure python; no pandas in the engine path) ----------
@@ -88,8 +101,7 @@ def _round3(value: float | None) -> float | None:
     return round(value, 3) if value is not None else None
 
 
-def compute_chart(candles: list[dict], now: datetime) -> dict:
-    """Dashboard chart payload from Saxo H1 candles (oldest first)."""
+def _clean_candles(candles: list[dict]) -> list[dict]:
     clean = []
     for row in candles or []:
         try:
@@ -100,6 +112,12 @@ def compute_chart(candles: list[dict], now: datetime) -> dict:
         clean.append({"t": row.get("time"), "o": round(o, 3),
                       "h": round(h, 3), "l": round(low, 3),
                       "c": round(c, 3)})
+    return clean
+
+
+def compute_chart(candles: list[dict], now: datetime) -> dict:
+    """Dashboard chart payload from Saxo H1 candles (oldest first)."""
+    clean = _clean_candles(candles)
     closes = [row["c"] for row in clean]
     bb_upper, bb_lower = _bollinger(closes)
     last24 = clean[-24:]
@@ -121,12 +139,187 @@ def compute_chart(candles: list[dict], now: datetime) -> dict:
     }
 
 
+def compute_chart_d1(candles: list[dict], now: datetime) -> dict:
+    """Dashboard D1 chart payload (はやちゃん supervisor timing chart).
+
+    Same shape as compute_chart (H1) so the dashboard can render both
+    with one component; candles are the Saxo daily bars already fetched
+    for the supervisor technicals, oldest first.
+    """
+    clean = _clean_candles(candles)
+    closes = [row["c"] for row in clean]
+    bb_upper, bb_lower = _bollinger(closes)
+    return {
+        "timeframe": "D1",
+        "source": "Saxo SIM daily candles (supervisor technicals fetch)",
+        "updated_at": now.isoformat(),
+        "candles": clean[-D1_CHART_CANDLES_SHOWN:],
+        "indicators": {
+            "sma20": _round3(_sma(closes, 20)),
+            "sma50": _round3(_sma(closes, 50)),
+            "sma200": _round3(_sma(closes, 200)),
+            "bb_upper": _round3(bb_upper),
+            "bb_lower": _round3(bb_lower),
+        },
+    }
+
+
+def _empty_chart_d1() -> dict:
+    return {"timeframe": "D1",
+            "source": "Saxo SIM daily candles (supervisor technicals fetch)",
+            "updated_at": None, "candles": [],
+            "indicators": {"sma20": None, "sma50": None, "sma200": None,
+                           "bb_upper": None, "bb_lower": None}}
+
+
 def _empty_chart() -> dict:
     return {"timeframe": "H1", "updated_at": None, "candles": [],
             "indicators": {"sma20": None, "sma50": None, "sma200": None,
                            "rsi14": None, "bb_upper": None,
                            "bb_lower": None, "high_24h": None,
                            "low_24h": None}}
+
+
+# -- supervisor (ユーちぇる監督) technicals, D1 ----------------------------
+# Confirmed from his videos 2026-12-14: horizontal support/resistance and
+# reversal candle form, no counter-trend against a weekly range breakout
+# or Bollinger expansion, moving-average position.
+def _bb_width_pct(closes: list[float]) -> float | None:
+    upper, lower = _bollinger(closes)
+    mean = _sma(closes, 20)
+    if upper is None or not mean:
+        return None
+    return (upper - lower) / mean * 100
+
+
+def _reversal_sign(clean: list[dict]) -> str | None:
+    if not clean:
+        return None
+    last = clean[-1]
+    if len(clean) >= 2:
+        prev = clean[-2]
+        if prev["c"] < prev["o"] and last["c"] > last["o"] \
+                and last["o"] <= prev["c"] and last["c"] >= prev["o"]:
+            return "bullish_engulfing"
+        if prev["c"] > prev["o"] and last["c"] < last["o"] \
+                and last["o"] >= prev["c"] and last["c"] <= prev["o"]:
+            return "bearish_engulfing"
+    candle_range = last["h"] - last["l"]
+    if candle_range <= 0:
+        return None
+    body = abs(last["c"] - last["o"])
+    upper_wick = last["h"] - max(last["o"], last["c"])
+    lower_wick = min(last["o"], last["c"]) - last["l"]
+    if lower_wick >= 2 * body and lower_wick >= 0.6 * candle_range \
+            and upper_wick <= 0.2 * candle_range:
+        return "pin_bar_bottom"
+    if upper_wick >= 2 * body and upper_wick >= 0.6 * candle_range \
+            and lower_wick <= 0.2 * candle_range:
+        return "pin_bar_top"
+    return None
+
+
+def _ma_position(last_close: float | None,
+                 smas: dict[str, float | None]) -> dict:
+    flags: dict[str, str | None] = {}
+    parts = []
+    for name, value in smas.items():
+        if last_close is None or value is None:
+            flags[name] = None
+            continue
+        flags[name] = ("above" if last_close > value
+                       else "below" if last_close < value else "at")
+        parts.append(f"{name.upper()}"
+                     f"{'上' if flags[name] == 'above' else '下' if flags[name] == 'below' else '同値'}")
+    return {**flags, "summary": "・".join(parts)}
+
+
+def compute_hayachan_technicals(candles: list[dict],
+                                now: datetime) -> dict:
+    """Supervisor-style D1 technicals from Saxo daily candles."""
+    clean = _clean_candles(candles)
+    closes = [row["c"] for row in clean]
+    last_close = closes[-1] if closes else None
+    smas = {"sma20": _sma(closes, 20), "sma50": _sma(closes, 50),
+            "sma200": _sma(closes, 200)}
+    bb_upper, bb_lower = _bollinger(closes)
+    width = _bb_width_pct(closes)
+    width_5d_ago = _bb_width_pct(closes[:-5]) if len(closes) > 5 else None
+    last20 = clean[-20:]
+    support = min((r["l"] for r in last20), default=None)
+    resistance = max((r["h"] for r in last20), default=None)
+    last5 = clean[-5:]
+    week_high = max((r["h"] for r in last5), default=None)
+    week_low = min((r["l"] for r in last5), default=None)
+    prior20 = clean[-25:-5] if len(clean) >= 25 else clean[:-5]
+    breakout = None
+    if last_close is not None and prior20:
+        if last_close > max(r["h"] for r in prior20):
+            breakout = "up"
+        elif last_close < min(r["l"] for r in prior20):
+            breakout = "down"
+    position_pct = None
+    if last_close is not None and week_high is not None \
+            and week_low is not None and week_high > week_low:
+        position_pct = round(
+            (last_close - week_low) / (week_high - week_low) * 100, 1)
+    return {
+        "timeframe": "D1",
+        "updated_at": now.isoformat(),
+        "sma20": _round3(smas["sma20"]),
+        "sma50": _round3(smas["sma50"]),
+        "sma200": _round3(smas["sma200"]),
+        "ma_position": _ma_position(last_close, smas),
+        "bb_upper": _round3(bb_upper),
+        "bb_lower": _round3(bb_lower),
+        "bb_width_pct": round(width, 2) if width is not None else None,
+        "bb_expanding": (width > width_5d_ago
+                         if width is not None and width_5d_ago is not None
+                         else None),
+        "support": support,
+        "resistance": resistance,
+        "dist_support_pips": (round((last_close - support) / PIP, 1)
+                              if last_close is not None
+                              and support is not None else None),
+        "dist_resistance_pips": (round((resistance - last_close) / PIP, 1)
+                                 if last_close is not None
+                                 and resistance is not None else None),
+        "weekly_range": {"high": week_high, "low": week_low,
+                         "position_pct": position_pct,
+                         "breakout": breakout},
+        "reversal_sign": _reversal_sign(clean),
+        "last_close": last_close,
+    }
+
+
+def _empty_hayachan_technicals() -> dict:
+    return {"timeframe": "D1", "updated_at": None, "sma20": None,
+            "sma50": None, "sma200": None,
+            "ma_position": {"sma20": None, "sma50": None,
+                            "sma200": None, "summary": ""},
+            "bb_upper": None, "bb_lower": None, "bb_width_pct": None,
+            "bb_expanding": None, "support": None, "resistance": None,
+            "dist_support_pips": None, "dist_resistance_pips": None,
+            "weekly_range": {"high": None, "low": None,
+                             "position_pct": None, "breakout": None},
+            "reversal_sign": None, "last_close": None}
+
+
+def compute_ai_technicals(chart: dict) -> dict:
+    """Technicals the Gemini chart analysis sees (H1 SMA/BB/RSI)."""
+    ind = chart.get("indicators", {})
+    result = {"timeframe": "H1",
+              "updated_at": chart.get("updated_at"),
+              "source": "Gemini chart analysis (H1 SMA/BB/RSI)",
+              "sma20": ind.get("sma20"), "sma50": ind.get("sma50"),
+              "sma200": ind.get("sma200"), "rsi14": ind.get("rsi14"),
+              "bb_upper": ind.get("bb_upper"),
+              "bb_lower": ind.get("bb_lower"),
+              "high_24h": ind.get("high_24h"),
+              "low_24h": ind.get("low_24h")}
+    if chart.get("error"):
+        result["error"] = chart["error"]
+    return result
 
 
 def _env_float(name: str, default: float) -> float:
@@ -183,6 +376,12 @@ class SimTrader:
         self._balance_fetched_at: datetime | None = None
         self._balance_attempt_at: datetime | None = None
         self._balance_error = ""
+        # Per-trader error isolation: a failing account (e.g. expired
+        # token -> HTTP 401) must never halt the other strategy, the
+        # paper portfolios or status writing.
+        self.error = ""
+        self.last_error_at: datetime | None = None
+        self._backoff_until: datetime | None = None
 
     def _event(self, kind: str, **fields) -> None:
         self._event_fn(kind, strategy=self.name, **fields)
@@ -228,33 +427,106 @@ class SimTrader:
         """
         entry, direction = position["entry_price"], position["direction"]
         best = position.get("best_price", entry)
+        # Trigger on the BEST unrealized, not the current price: after
+        # a stop repair reset the stop, price may already have fallen
+        # back below +trail pips while best-30pips is still below
+        # price and must be restored (2026-12-26). Candidate must stay
+        # on the safe side of price so restoring never closes at market.
         if direction == "BUY":
             best = max(best, price)
-            unreal_pips = (price - entry) / PIP
+            best_unreal_pips = (best - entry) / PIP
             candidate = best - self.trail_pips * PIP
             current = position["stop_price"]
-            if unreal_pips >= self.trail_pips and candidate > current + PIP:
+            if best_unreal_pips >= self.trail_pips \
+                    and candidate > current + PIP and candidate < price:
                 position["best_price"] = best
                 return round(candidate, 3)
         else:
             best = min(best, price)
-            unreal_pips = (entry - price) / PIP
+            best_unreal_pips = (entry - best) / PIP
             candidate = best + self.trail_pips * PIP
             current = position["stop_price"]
-            if unreal_pips >= self.trail_pips and candidate < current - PIP:
+            if best_unreal_pips >= self.trail_pips \
+                    and candidate < current - PIP and candidate > price:
                 position["best_price"] = best
                 return round(candidate, 3)
         position["best_price"] = best
         return None
+
+    @staticmethod
+    def _daily_stop_check_due(known: dict, now: datetime) -> bool:
+        """Once per JST day after 07:15, re-adopt to repair the stop
+        Saxo SIM drops around then (observed 2026-12-22/23/25/26)."""
+        if not known:
+            return False
+        if (now.hour, now.minute) < (7, 15):
+            return False
+        return known.get("stop_checked_date") != now.date().isoformat()
+
+    @staticmethod
+    def _same_position(old: dict, saxo_pos: dict) -> bool:
+        """Same open position, allowing Saxo rollover entry drift.
+
+        Saxo adjusts OpenPrice by the daily rollover (~2pips/day;
+        161.591 -> 161.572 on 2026-12-26), so exact entry matching
+        mistook the same position for a new one and repair discarded
+        trailing progress. Prefer PositionId when both sides have it;
+        otherwise same direction with entry within 20pips.
+        """
+        if not old or old.get("direction") != saxo_pos.get("direction"):
+            return False
+        old_id = str(old.get("position_id") or "")
+        new_id = str(saxo_pos.get("position_id")
+                     or saxo_pos.get("deal_id") or "")
+        if old_id and new_id:
+            return old_id == new_id
+        try:
+            return abs(float(old["entry_price"])
+                       - float(saxo_pos["entry_price"])) <= 20 * PIP
+        except (KeyError, TypeError, ValueError):
+            return False
 
     def _saxo_position_and_stop(self) -> tuple[dict | None, dict | None]:
         uic = self.client.resolve_uic(self.instrument)
         positions = [p for p in self.client.get_positions()
                      if p["uic"] == uic]
         orders = [o for o in self.client.get_orders() if o["uic"] == uic]
-        stop_order = next((o for o in orders
-                           if o["order_type"] == "Stop"), None)
-        return (positions[0] if positions else None), stop_order
+        stops = [o for o in orders if o["order_type"] == "Stop"]
+        position = positions[0] if positions else None
+        if not stops:
+            return position, None
+        if position is None and not self.state.get("pending_entry"):
+            # Orphan stops with no position would open a reverse
+            # position when hit: cancel them all.
+            for orphan in stops:
+                self.client.cancel_order(orphan["order_id"])
+                self._event("orphan_stop_cancelled",
+                            order_id=orphan["order_id"],
+                            stop_price=orphan.get("price"))
+            return None, None
+        # Exactly one stop may work per position. Duplicates built
+        # up while stops were invisible to the engine (11 on the
+        # hayachan SIM account, 2026-12-26): keep the known stop
+        # order, else the most favorable price, cancel the rest.
+        known_id = str((self.state.get("position") or {})
+                       .get("stop_order_id") or "")
+        keep = next((o for o in stops
+                     if str(o["order_id"]) == known_id), None)
+        if keep is None:
+            direction = (position or {}).get("direction") or \
+                (self.state.get("position") or {}).get("direction")
+            keep = (max(stops, key=lambda o: o.get("price") or 0)
+                    if direction == "BUY"
+                    else min(stops, key=lambda o: o.get("price")
+                             or float("inf")))
+        for dupe in stops:
+            if dupe is not keep:
+                self.client.cancel_order(dupe["order_id"])
+                self._event("duplicate_stop_cancelled",
+                            order_id=dupe["order_id"],
+                            stop_price=dupe.get("price"),
+                            kept_order_id=keep["order_id"])
+        return position, keep
 
     def _adopt_position(self, saxo_pos: dict, stop_order: dict | None,
                         price: float) -> None:
@@ -265,26 +537,82 @@ class SimTrader:
             stop_order_id = stop_order["order_id"]
         else:
             # Position without a stop must not persist: place one now.
+            # Saxo SIM drops stop orders around 07:15 JST daily
+            # (observed 2026-12-22/23/25); restoring only entry-30pips
+            # would throw away trailing progress, so keep the best
+            # known stop for the same position.
             stop_price = round(entry - self.stop_pips * PIP, 3) \
                 if direction == "BUY" else \
                 round(entry + self.stop_pips * PIP, 3)
+            old_pos = self.state.get("position") or {}
+            if self._same_position(old_pos, saxo_pos):
+                known = [stop_price]
+                if old_pos.get("stop_price"):
+                    known.append(float(old_pos["stop_price"]))
+                # best-trail only once the ratchet had actually
+                # triggered (best unrealized >= trail pips); otherwise
+                # it would tighten a stop that never trailed.
+                if old_pos.get("best_price"):
+                    best = float(old_pos["best_price"])
+                    old_entry = float(old_pos.get("entry_price") or entry)
+                    best_unreal = ((best - old_entry) / PIP
+                                   if direction == "BUY"
+                                   else (old_entry - best) / PIP)
+                    if best_unreal >= self.trail_pips:
+                        known.append(round(
+                            best - self.trail_pips * PIP, 3)
+                            if direction == "BUY"
+                            else round(best + self.trail_pips * PIP, 3))
+                stop_price = max(known) if direction == "BUY" \
+                    else min(known)
             self._event("stop_missing_repair", direction=direction,
                         entry_price=entry, stop_price=stop_price)
-            result = self.client.place_stop_order(
-                self.instrument, direction, saxo_pos["size"], stop_price)
-            stop_order_id = result["order_id"]
+            try:
+                result = self.client.place_stop_order(
+                    self.instrument, direction, saxo_pos["size"],
+                    stop_price)
+                stop_order_id = result["order_id"]
+            except SaxoError as exc:
+                if "409" not in str(exc):
+                    raise
+                # A stop already exists at Saxo (it is just not
+                # listed by orders/me): keep the known stop, do not
+                # retry placing duplicates every tick.
+                self._event("stop_repair_conflict_existing",
+                            direction=direction, entry_price=entry,
+                            stop_price=stop_price)
+                if self._same_position(old_pos, saxo_pos) \
+                        and old_pos.get("stop_order_id"):
+                    stop_order_id = old_pos["stop_order_id"]
+                    if old_pos.get("stop_price") != stop_price:
+                        self.client.update_position(
+                            stop_order_id, stop_level=stop_price)
+                else:
+                    stop_order_id = None
         old = self.state.get("position") or {}
+        same = self._same_position(old, saxo_pos)
         pending = self.state.get("pending_entry") or {}
+        old_best = (old.get("best_price") or entry) if same else entry
         self.state["position"] = {
             "direction": direction, "quantity": saxo_pos["size"],
             "entry_price": entry, "stop_price": stop_price,
             "stop_order_id": stop_order_id,
-            "best_price": max(entry, price) if direction == "BUY"
-                          else min(entry, price),
-            "opened_at": old.get("opened_at") or
+            "position_id": str(saxo_pos.get("position_id")
+                               or saxo_pos.get("deal_id") or ""),
+            "best_price": (max(entry, price, old_best)
+                           if direction == "BUY" else
+                           min(entry, price, old_best))
+            if price else old_best,
+            "opened_at": (old.get("opened_at") if same else None) or
                          datetime.now(JST).isoformat(),
-            "judgment": old.get("judgment"),
-            "signal_meta": old.get("signal_meta") or pending.get("meta"),
+            "judgment": old.get("judgment") if same else None,
+            "signal_meta": (old.get("signal_meta") if same else None)
+                           or pending.get("meta"),
+            "stop_checked_date": (
+                datetime.now(JST).date().isoformat()
+                if (datetime.now(JST).hour,
+                    datetime.now(JST).minute) >= (7, 15)
+                else (old.get("stop_checked_date") if same else "")),
         }
         self.state["pending_entry"] = None
         self._save()
@@ -340,12 +668,21 @@ class SimTrader:
         saxo_pos, stop_order = self._saxo_position_and_stop()
         # Position disappeared at Saxo (stop hit / closed): record exit.
         if self.state.get("position") and not saxo_pos:
-            self._record_exit(price, "position closed at Saxo (stop/manual)")
+            self._record_exit(
+                price or self.state["position"]["entry_price"],
+                "position closed at Saxo (stop/manual)")
         # Adopt whatever Saxo says is open (source of truth).
         if saxo_pos:
             known = self.state.get("position") or {}
-            if known.get("entry_price") != saxo_pos["entry_price"] \
-                    or known.get("direction") != saxo_pos["direction"]:
+            # Re-adopt for a genuinely new position, or once per JST
+            # day after 07:15 when no stop is listed (the daily
+            # ~07:15 stop-drop repair check). Stops ARE listed by
+            # orders/me as OpenOrderType=Stop (2026-12-26); before
+            # that mapping fix they looked missing and repair placed
+            # a duplicate stop every day.
+            if not self._same_position(known, saxo_pos) \
+                    or (not stop_order
+                        and self._daily_stop_check_due(known, now)):
                 self._adopt_position(saxo_pos, stop_order, price)
                 self._event("position_adopted",
                             direction=saxo_pos["direction"],
@@ -356,12 +693,22 @@ class SimTrader:
                     stop_order["price"])
                 self.state["position"]["stop_order_id"] = \
                     stop_order["order_id"]
+                # Rollover entry drift: follow Saxo, keep trailing state.
+                self.state["position"]["entry_price"] = \
+                    saxo_pos["entry_price"]
+                if saxo_pos.get("position_id"):
+                    self.state["position"]["position_id"] = str(
+                        saxo_pos["position_id"])
 
         position = self.state.get("position")
         block = ""
-        if position and market_open:
-            # Signal flip -> close now, cancel leftover stop.
-            if signal in ("buy", "sell") and fresh \
+        if position and (market_open or stop_order):
+            # Trailing ratchet also runs while closed (stop orders are
+            # accepted then, as the 07:15 repair shows) so a repair
+            # that reset the stop is restored before the next open
+            # instead of gapping through the lost lock. Flip-close
+            # still requires an open market.
+            if market_open and signal in ("buy", "sell") and fresh \
                     and signal.upper() != position["direction"]:
                 result = self.client.close_position(
                     instrument=self.instrument)
@@ -404,10 +751,50 @@ class SimTrader:
         self.block_reason = block
         return block, position
 
+    def _record_error(self, exc: BaseException, now: datetime) -> None:
+        self.error = f"{type(exc).__name__}: {exc}"[:300]
+        self.last_error_at = now
+        # Back off on ANY Saxo error, not just 401: a failing
+        # stop-move PATCH retried every 5s tick produced hundreds of
+        # error events per hour on 2026-12-23.
+        self._backoff_until = now + timedelta(
+            seconds=AUTH_ERROR_BACKOFF_SEC)
+        self.block_reason = f"saxo error: {self.error}"[:200]
+        self._event("saxo_error", error=self.error,
+                    backoff_until=self._backoff_until.isoformat()
+                    if self._backoff_until else None)
+
+    def tick_guarded(self, signal: str | None, fresh: bool, quote: dict,
+                     market_open: bool, now: datetime,
+                     meta: dict | None = None) -> tuple[str, dict | None]:
+        """tick() with per-trader error isolation + auth backoff.
+
+        Any Saxo failure is recorded on this trader only; the caller
+        continues with the other trader, paper portfolios and status.
+        After an auth/401 error this trader makes no Saxo calls for
+        AUTH_ERROR_BACKOFF_SEC.
+        """
+        if self._backoff_until is not None and now < self._backoff_until:
+            self.block_reason = (
+                f"saxo auth error backoff until "
+                f"{self._backoff_until.isoformat()}")
+            return self.block_reason, self.state.get("position")
+        try:
+            block, position = self.tick(signal, fresh, quote,
+                                        market_open, now, meta)
+        except Exception as exc:  # isolate: never halt the engine
+            self._record_error(exc, now)
+            return self.block_reason, self.state.get("position")
+        self.error = ""
+        self._backoff_until = None
+        return block, position
+
     def _refresh_balance(self, now: datetime | None = None) -> None:
         """Fetch account balance at most once per 300s (attempt-based,
         so failures throttle too). Keeps the last good values."""
         now = now or datetime.now(JST)
+        if self._backoff_until is not None and now < self._backoff_until:
+            return  # auth backoff: no Saxo calls at all
         if self._balance_attempt_at is not None and \
                 (now - self._balance_attempt_at).total_seconds() < 300:
             return
@@ -416,6 +803,8 @@ class SimTrader:
             info = self.client.get_account_info() or {}
         except Exception as exc:  # keep last cache, surface the error
             self._balance_error = f"{type(exc).__name__}: {exc}"
+            if _is_auth_error(exc):
+                self._record_error(exc, now)
             return
         self._balance_cache = {
             "balance": info.get("balance"),
@@ -427,8 +816,9 @@ class SimTrader:
         self._balance_fetched_at = now
         self._balance_error = ""
 
-    def status(self, price: float | None) -> dict:
-        self._refresh_balance()
+    def status(self, price: float | None,
+               now: datetime | None = None) -> dict:
+        self._refresh_balance(now)
         position = self.state.get("position")
         unreal = None
         if position and price:
@@ -451,6 +841,11 @@ class SimTrader:
             "balance_fetched_at": self._balance_fetched_at.isoformat()
             if self._balance_fetched_at else None,
             "balance_error": self._balance_error,
+            "error": self.error,
+            "last_error_at": self.last_error_at.isoformat()
+            if self.last_error_at else None,
+            "next_retry_at": self._backoff_until.isoformat()
+            if self._backoff_until else None,
             "entry_block_reason": self.block_reason,
         }
 
@@ -494,8 +889,16 @@ class RealtimeEngine:
         self.trail_pips = _env_float("TRADE_TRAIL_PIPS", 30)
         self.daily_loss_limit_pips = _env_float("TRADE_DAILY_LOSS_PIPS", 60)
         self.judgment_max_age_min = _env_float("JUDGMENT_MAX_AGE_MIN", 90)
+        # No-entry hours: SIM may enter 00:00-07:00 JST too (owner
+        # instruction 2026-12-21, verification around the clock);
+        # live keeps the 00:00-07:00 guard. Env overrides either way;
+        # start == end disables the guard.
+        environment = str(getattr(self.client, "environment", None)
+                          or os.getenv("SAXO_ENV", "sim")).lower()
+        default_end_hour = 0 if environment == "sim" else 7
         self.no_entry_start_hour = int(_env_float("NO_ENTRY_START_HOUR", 0))
-        self.no_entry_end_hour = int(_env_float("NO_ENTRY_END_HOUR", 7))
+        self.no_entry_end_hour = int(
+            _env_float("NO_ENTRY_END_HOUR", default_end_hour))
         self.price_poll_sec = _env_float("PRICE_POLL_SEC", 5)
         self.judgment_poll_sec = _env_float("JUDGMENT_POLL_SEC", 30)
         self.state: dict = self._load_state()
@@ -548,9 +951,21 @@ class RealtimeEngine:
         self._chart_cache: dict | None = None
         self._chart_attempt_at: datetime | None = None
         self._chart_error = ""
+        # Supervisor D1 technicals cache (<=1 fetch/900s).
+        self.supervisor_poll_sec = SUPERVISOR_POLL_SEC
+        self._supervisor_cache: dict | None = None
+        self._chart_d1_cache: dict | None = None
+        self._supervisor_attempt_at: datetime | None = None
+        self._supervisor_error = ""
         self._stop = threading.Event()
         self._last_judgment_poll = 0.0
         self._judgment: Judgment | None = None
+        # Last good quote, kept (flagged stale) when a fetch fails so
+        # paper stats / dashboard status keep writing.
+        self._last_quote: dict | None = None
+        self._last_quote_at: datetime | None = None
+        self._quote_error = ""
+        self._quote_backoff_until: datetime | None = None
 
     # -- persistence -------------------------------------------------------
     def _load_state(self) -> dict:
@@ -657,6 +1072,65 @@ class RealtimeEngine:
             chart["error"] = self._chart_error
         return chart
 
+    def _hayachan_technicals_status(self, now: datetime) -> dict:
+        """Supervisor D1 technicals, fetched at most once per
+        supervisor_poll_sec (attempt-based). Keeps the last good
+        payload; failures surface as ["error"], never break the tick."""
+        if self._supervisor_attempt_at is None or (
+                now - self._supervisor_attempt_at).total_seconds() \
+                >= self.supervisor_poll_sec:
+            self._supervisor_attempt_at = now
+            try:
+                candles = self.client.get_historical_prices(
+                    self.instrument, "DAY", SUPERVISOR_CANDLES_FETCH)
+                self._supervisor_cache = compute_hayachan_technicals(
+                    candles, now)
+                self._chart_d1_cache = compute_chart_d1(candles, now)
+                self._supervisor_error = ""
+            except Exception as exc:  # keep last cache, never break tick
+                self._supervisor_error = \
+                    f"{type(exc).__name__}: {exc}"[:300]
+        tech = dict(self._supervisor_cache
+                    or _empty_hayachan_technicals())
+        if self._supervisor_error:
+            tech["error"] = self._supervisor_error
+        return tech
+
+    def _chart_d1_status(self) -> dict:
+        """D1 candles for the はやちゃん timing chart. Filled by the
+        same fetch as _hayachan_technicals_status (call that first);
+        keeps the last good payload on fetch failure."""
+        chart = dict(self._chart_d1_cache or _empty_chart_d1())
+        if self._supervisor_error:
+            chart["error"] = self._supervisor_error
+        return chart
+
+    def _fetch_quote(self, now: datetime) -> tuple[dict, bool]:
+        """Quote with failure isolation: returns (quote, stale).
+
+        On failure the last good quote is returned flagged stale (or an
+        empty quote if none yet); auth errors back off for
+        AUTH_ERROR_BACKOFF_SEC instead of retrying every tick.
+        """
+        if self._quote_backoff_until is not None \
+                and now < self._quote_backoff_until:
+            return dict(self._last_quote or {}), True
+        try:
+            quote = self.client.get_market_info(self.instrument) or {}
+            if quote.get("mid") is None and quote.get("bid") is None:
+                raise SaxoError("quote returned without a price")
+        except Exception as exc:  # never halt paper/status on quote
+            self._quote_error = f"{type(exc).__name__}: {exc}"[:300]
+            if _is_auth_error(exc):
+                self._quote_backoff_until = now + timedelta(
+                    seconds=AUTH_ERROR_BACKOFF_SEC)
+            return dict(self._last_quote or {}), True
+        self._quote_error = ""
+        self._quote_backoff_until = None
+        self._last_quote = dict(quote)
+        self._last_quote_at = now
+        return quote, False
+
     # -- one loop iteration -------------------------------------------------
     def tick(self) -> dict:
         now = datetime.now(JST)
@@ -664,12 +1138,15 @@ class RealtimeEngine:
             self._judgment = self.feed.poll()
             self._last_judgment_poll = time.time()
         judgment = self._judgment
-        quote = self.client.get_market_info(self.instrument)
+        quote, quote_stale = self._fetch_quote(now)
         price = quote.get("mid") or quote.get("bid")
-        market_open = bool(quote.get("market_open"))
-        self._update_paper_comparison(judgment, quote, market_open, now)
+        # A stale quote must not drive entries/trailing/paper fills.
+        market_open = bool(quote.get("market_open")) and not quote_stale
+        if not quote_stale:
+            self._update_paper_comparison(judgment, quote, market_open,
+                                          now)
         # はやちゃん judgment -> SIM account 1 (existing behavior).
-        block, position = self.sim_hayachan.tick(
+        block, position = self.sim_hayachan.tick_guarded(
             judgment.judgment if judgment else None,
             bool(judgment
                  and judgment.is_fresh(self.judgment_max_age_min)),
@@ -690,7 +1167,7 @@ class RealtimeEngine:
             # current_direction already returns skip when stale; keep the
             # raw direction so the block reason can say "stale".
             raw = self.ai_strategy.last_signal.get("direction", "skip")
-            ai_block, _ = self.sim_ai.tick(
+            ai_block, _ = self.sim_ai.tick_guarded(
                 raw if raw in ("buy", "sell") else ai_signal,
                 ai_fresh, quote, market_open, now,
                 meta={"ai_confidence":
@@ -699,7 +1176,8 @@ class RealtimeEngine:
                       self.ai_strategy.last_signal.get("pattern"),
                       "ai_reasoning":
                       self.ai_strategy.last_signal.get("reasoning", "")})
-        unreal = self.sim_hayachan.status(price)["unrealized_pips"]
+        unreal = self.sim_hayachan.status(price, now)["unrealized_pips"]
+        chart = self._chart_status(now)
         self.status = {
             "running": True,
             "updated_at": now.isoformat(),
@@ -707,6 +1185,10 @@ class RealtimeEngine:
             "instrument": self.instrument,
             "price": price, "bid": quote.get("bid"), "ask": quote.get("ask"),
             "market_open": market_open,
+            "quote_stale": quote_stale,
+            "quote_error": self._quote_error,
+            "quote_fetched_at": self._last_quote_at.isoformat()
+            if self._last_quote_at else None,
             "quote_updated_at": quote.get("last_updated"),
             "judgment": {
                 "judgment": judgment.judgment if judgment else None,
@@ -724,8 +1206,8 @@ class RealtimeEngine:
                          if position else None),
             "entry_block_reason": block,
             "sim": {
-                "hayachan": self.sim_hayachan.status(price),
-                "ai_legacy": (self.sim_ai.status(price)
+                "hayachan": self.sim_hayachan.status(price, now),
+                "ai_legacy": (self.sim_ai.status(price, now)
                               if self.sim_ai is not None else {
                                   "enabled": False,
                                   "disabled_reason":
@@ -739,10 +1221,15 @@ class RealtimeEngine:
                                   "currency": None,
                                   "balance_fetched_at": None,
                                   "balance_error": "",
+                                  "error": "", "last_error_at": None,
+                                  "next_retry_at": None,
                                   "entry_block_reason": ai_block}),
             },
             "comparison": self._comparison_status(price),
-            "chart": self._chart_status(now),
+            "chart": chart,
+            "hayachan_technicals": self._hayachan_technicals_status(now),
+            "chart_d1": self._chart_d1_status(),
+            "ai_technicals": compute_ai_technicals(chart),
             "kill_switch": self.kill_path.exists(),
             "daily_realized_pips": self._daily()["realized_pips"],
             "rules": {"quantity": self.quantity,

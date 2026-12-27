@@ -1036,6 +1036,17 @@ def test_saxo_client_full_surface(monkeypatch, tmp_path):
     assert closed["closed_direction"] == "BUY"
     assert client.update_position("9", stop_level=149.8) is True
     assert client.update_position("9", limit_level=151.2) is True
+    patches = [body for method, url, body, _ in calls
+               if method == "PATCH" and "/trade/v2/orders" in url]
+    assert patches[0]["OrderType"] == "Stop"
+    assert patches[0]["OrderId"] == "9"
+    assert patches[0]["OrderPrice"] == 149.8
+    assert patches[0]["BuySell"] == "Sell"
+    assert patches[0]["Amount"] == 1000
+    assert patches[0]["Uic"] == 42
+    assert patches[0]["AccountKey"] == "KEY"
+    assert "Orders" not in patches[0]
+    assert patches[1]["OrderType"] == "Limit"
     with pytest.raises(SaxoError):
         client.update_position("9")
     assert client.place_stop_order("USD_JPY", "SELL", 500, 150.5)["success"]

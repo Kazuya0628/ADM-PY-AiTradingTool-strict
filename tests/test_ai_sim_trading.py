@@ -85,8 +85,8 @@ class FakeSimClient:
 def make_engine(tmp_path, judgment="skip", ai_direction="buy",
                 ai_fresh=True, with_ai=True):
     tmp_path.mkdir(parents=True, exist_ok=True)
-    client = FakeSimClient("23092093")
-    ai_client = FakeSimClient("23092276") if with_ai else None
+    client = FakeSimClient("10000001")
+    ai_client = FakeSimClient("10000002") if with_ai else None
     feed_file = tmp_path / "judgment.json"
     feed_file.write_text(json.dumps({
         "judgment": judgment, "confidence": "中", "headline": "test",

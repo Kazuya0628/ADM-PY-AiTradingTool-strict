@@ -119,6 +119,11 @@ class FakeClient:
         self.stop_order = None
         return True
 
+    def place_stop_order(self, instrument, direction, size, stop_price):
+        self.stop_order = {"order_id": "S2", "order_type": "Stop",
+                           "price": stop_price, "uic": 42}
+        return {"order_id": "S2"}
+
 
 def make_engine(tmp_path, judgment="buy", age_min=0):
     client = FakeClient()
@@ -186,3 +191,130 @@ def test_entry_blocked_at_night_and_by_kill_switch(tmp_path):
     engine.kill_path.touch()
     day = datetime(2026, 12, 21, 12, 0, tzinfo=JST)
     assert "kill" in engine.entry_block_reason(judgment, True, day)
+
+
+def test_sim_may_enter_at_night_live_keeps_guard(tmp_path, monkeypatch):
+    # Owner instruction 2026-12-21: SIM only, 00:00-07:00 JST entries
+    # allowed; live keeps the no-entry guard by default.
+    for name in ("NO_ENTRY_START_HOUR", "NO_ENTRY_END_HOUR",
+                 "SAXO_AI_CONNECTOR"):
+        monkeypatch.delenv(name, raising=False)
+    feed_file = tmp_path / "judgment.json"
+    feed_file.write_text(json.dumps({
+        "judgment": "buy", "confidence": "中", "headline": "test",
+        "updatedAt": datetime.now(timezone.utc).isoformat()}))
+    night = datetime(2026, 12, 21, 3, 0, tzinfo=JST)
+
+    sim_engine = RealtimeEngine(
+        client=FakeClient(),
+        feed=JudgmentFeed(file_path=str(feed_file)),
+        data_dir=tmp_path / "sim-data")
+    assert (sim_engine.no_entry_start_hour,
+            sim_engine.no_entry_end_hour) == (0, 0)
+    assert sim_engine.entry_block_reason(
+        sim_engine.feed.poll(), True, night) == ""
+
+    class LiveFakeClient(FakeClient):
+        environment = "live"
+
+    live_engine = RealtimeEngine(
+        client=LiveFakeClient(),
+        feed=JudgmentFeed(file_path=str(feed_file)),
+        data_dir=tmp_path / "live-data")
+    assert (live_engine.no_entry_start_hour,
+            live_engine.no_entry_end_hour) == (0, 7)
+    assert "no-entry" in live_engine.entry_block_reason(
+        live_engine.feed.poll(), True, night)
+
+
+def test_stop_repair_preserves_trailing_progress(tmp_path):
+    # Saxo SIM drops stops ~07:15 JST; repair must not reset the
+    # trailed stop back to entry-30pips.
+    engine, client, _ = make_engine(tmp_path)
+    engine.tick()
+    client.price = 162.20
+    engine.tick()  # stop trails to 161.90
+    assert client.stop_order["price"] == 161.90
+    client.stop_order = None  # Saxo dropped it
+    # Force re-adoption path
+    engine.state["position"] = dict(engine.state["position"])
+    trader = engine.sim_hayachan if hasattr(engine, "sim_hayachan") else engine
+    pos = {"uic": 42, "direction": "BUY", "size": 1000,
+           "entry_price": client.position["entry_price"]}
+    trader._adopt_position(pos, None, client.price)
+    assert client.stop_order["price"] == 161.90
+
+
+def test_stop_repair_preserves_trailing_after_rollover_entry_drift(tmp_path):
+    # 2026-12-26: Saxo rollover moved OpenPrice 161.591 -> 161.572
+    # overnight, so exact entry-price matching discarded the trailed
+    # stop (161.736) and repair reset it to entry-30pips (161.272).
+    engine, client, _ = make_engine(tmp_path)
+    engine.tick()
+    client.price = 162.20
+    engine.tick()  # stop trails to 161.90
+    assert client.stop_order["price"] == 161.90
+    client.stop_order = None  # Saxo dropped it ~07:15 JST
+    trader = engine.sim_hayachan if hasattr(engine, "sim_hayachan") else engine
+    pos = {"uic": 42, "direction": "BUY", "size": 1000,
+           "entry_price": client.position["entry_price"] - 0.019}
+    trader._adopt_position(pos, None, client.price)
+    assert client.stop_order["price"] == 161.90
+
+
+def test_trailing_restores_after_price_falls_back_below_trigger(tmp_path):
+    # Best price already passed +30pips, then price fell back to
+    # +26.8pips while the stop sat at entry-30pips after a repair:
+    # the ratchet must still restore best-30pips (below price).
+    engine, client, _ = make_engine(tmp_path)
+    engine.tick()
+    client.price = 162.20
+    engine.tick()  # stop trails to 161.90, best 162.20
+    client.stop_order["price"] = 161.505  # repair reset it
+    trader = engine.sim_hayachan if hasattr(engine, "sim_hayachan") else engine
+    trader.state["position"]["stop_price"] = 161.505
+    client.price = 162.07  # +26.5pips, still above 161.90
+    engine.tick()
+    assert client.stop_order["price"] == 161.90
+
+
+def test_get_orders_maps_open_order_type():
+    # Saxo /port/v1/orders/me uses OpenOrderType, not OrderType
+    # (verified live 2026-12-26). Reading OrderType made every stop
+    # invisible, so daily repair kept placing duplicate stops
+    # (11 working sell stops on the hayachan SIM account).
+    def transport(method, url, body, headers):
+        if url.endswith("/port/v1/orders/me"):
+            return 200, {"Data": [{
+                "OrderId": "5042739471", "BuySell": "Sell",
+                "OpenOrderType": "Stop", "Price": 161.736,
+                "Amount": 1000.0, "Uic": 42, "Status": "Working",
+                "AssetType": "FxSpot", "RelatedOpenOrders": []}]}
+        return 200, {"Data": []}
+    client = SaxoClient(auth="token", access_token="x",
+                        transport=transport)
+    orders = client.get_orders()
+    assert orders[0]["order_type"] == "Stop"
+    assert orders[0]["price"] == 161.736
+
+
+def test_duplicate_stops_cancelled_keeping_known(tmp_path):
+    engine, client, _ = make_engine(tmp_path)
+    engine.tick()  # entry
+    engine.tick()  # adopt BUY position + stop S1
+    trader = engine.sim_hayachan if hasattr(engine, "sim_hayachan") else engine
+    known_id = trader.state["position"]["stop_order_id"]
+    dupes = [
+        {"order_id": known_id, "order_type": "Stop", "price": 161.736,
+         "uic": 42},
+        {"order_id": "DUP1", "order_type": "Stop", "price": 161.272,
+         "uic": 42},
+        {"order_id": "DUP2", "order_type": "Stop", "price": 161.736,
+         "uic": 42},
+    ]
+    client.get_orders = lambda: list(dupes)
+    cancelled = []
+    client.cancel_order = lambda oid: cancelled.append(oid) or True
+    pos, stop = trader._saxo_position_and_stop()
+    assert stop["order_id"] == known_id
+    assert sorted(cancelled) == ["DUP1", "DUP2"]

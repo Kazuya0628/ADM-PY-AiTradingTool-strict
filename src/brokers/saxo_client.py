@@ -349,11 +349,15 @@ class SaxoClient:
         return [{
             "order_id": str(item.get("OrderId", "")),
             "direction": item.get("BuySell"),
-            "order_type": item.get("OrderType"),
+            # orders/me calls it OpenOrderType (verified live
+            # 2026-12-26); OrderType is the request-side field name.
+            "order_type": item.get("OpenOrderType")
+                          or item.get("OrderType"),
             "price": item.get("Price"),
             "amount": item.get("Amount"),
             "uic": item.get("Uic"),
             "status": item.get("Status"),
+            "asset_type": item.get("AssetType"),
             "related_open_orders": item.get("RelatedOpenOrders", []),
         } for item in data]
 
@@ -430,9 +434,26 @@ class SaxoClient:
         price = stop_level if stop_level is not None else limit_level
         if price is None:
             raise SaxoError("update_position needs stop_level or limit_level")
-        body = {"Orders": [{"OrderId": deal_id,
-                            "OrderPrice": round(price, 3),
-                            "ManualOrder": False}]}
+        # Saxo PATCH requires the entire order structure; a partial
+        # {"Orders": [...]} body is rejected with
+        # "'Order Type' must not be empty" (observed 2026-12-23).
+        existing = next((o for o in self.get_orders()
+                         if o["order_id"] == str(deal_id)), None)
+        if existing is None:
+            raise SaxoError(f"order {deal_id} not found for update")
+        order_type = "Stop" if stop_level is not None else "Limit"
+        body = {
+            "AccountKey": self.account_key(),
+            "Amount": int(existing["amount"]),
+            "BuySell": existing["direction"],
+            "OrderType": order_type,
+            "OrderPrice": round(price, 3),
+            "OrderId": str(deal_id),
+            "Uic": existing["uic"],
+            "AssetType": existing.get("asset_type") or "FxSpot",
+            "ManualOrder": False,
+            "OrderDuration": {"DurationType": "GoodTillCancel"},
+        }
         self.call("PATCH", "/trade/v2/orders", body)
         return True
 
