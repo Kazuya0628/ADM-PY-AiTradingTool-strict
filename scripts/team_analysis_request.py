@@ -9,7 +9,9 @@ Two modes:
   --parse    Read the team's reply text from stdin, extract and
              validate the JSON judgment, and write TEAM_JUDGMENT_FILE
              (env, or --file, default data/team-judgment.json) with
-             updated_at=now JST. Exit nonzero on invalid input.
+             updated_at=now JST (judged_at keeps the reply's own
+             timestamp when it carries one). Exit nonzero on invalid
+             input.
 
 The realtime engine paper-trades this judgment under the same rules
 as the other strategies; it never places SIM orders.
@@ -143,12 +145,18 @@ def extract_judgment(text):
     if not isinstance(reasons, list) or not all(
             isinstance(r, str) for r in reasons):
         raise ValueError("reasons must be a list of strings")
+    # Keep the judgment execution time from the reply itself when it is
+    # present; updated_at stays the parse time (2026-12-26 review F21).
+    judged_at = next((data.get(key)
+                      for key in ("updatedAt", "updated_at", "judgment_at",
+                                  "judged_at") if data.get(key)), None)
     return {
         "judgment": judgment,
         "confidence": confidence,
         "headline": str(data.get("headline", "")),
         "reasons": reasons,
         "updated_at": datetime.now(JST).isoformat(),
+        "judged_at": judged_at,
         "source": "ai-team",
     }
 

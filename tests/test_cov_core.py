@@ -973,7 +973,7 @@ def _saxo_transport(calls, overrides=None):
                 {"Time": "t2", "Open": 150.0, "High": 151.0, "Low": 149.0,
                  "Close": 150.5},
             ]}
-        if url.endswith("/port/v1/positions/me"):
+        if "/port/v1/positions/me" in url:
             return 200, {"Data": [
                 {"PositionId": 1, "PositionBase": {"Amount": 1000, "Uic": 42,
                                                    "OpenPrice": 150.0,
@@ -985,7 +985,7 @@ def _saxo_transport(calls, overrides=None):
                                                    "Status": "Open"},
                  "PositionView": {}},
             ]}
-        if url.endswith("/port/v1/orders/me"):
+        if "/port/v1/orders/me" in url:
             return 200, {"Data": [{"OrderId": 9, "BuySell": "Sell",
                                    "OrderType": "Stop", "Price": 149.5,
                                    "Amount": 1000, "Uic": 42,

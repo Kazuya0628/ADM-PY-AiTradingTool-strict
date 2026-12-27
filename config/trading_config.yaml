@@ -24,14 +24,18 @@ broker:
   auth_env: "SAXO_AUTH"       # muse / oauth / token
 
 # Realtime auto-trading (supervisor-monitor はやちゃん judgment -> Saxo)
+# NOTE (2026-12-26): this section is reference-only. The engine reads its
+# runtime values from environment variables (.env / systemd unit); editing
+# this yaml does NOT change engine behavior (owner decision: keep as
+# reference, runtime env is authoritative).
 realtime:
   instrument: "USD_JPY"
   quantity_units: 1000
   stop_loss_pips: 30          # mandatory related stop; never enter without
   take_profit: null           # no preset TP; trailing stop instead
-  trail_pips: 30              # +30 -> breakeven, +60 -> lock +30, then trail
+  trail_pips: 30              # continuous trailing: +30 -> breakeven, then stop follows best price -30 pips (no staged +60 lock; 2026-12-26 spec confirmed to match implementation)
   max_open_positions: 1
-  daily_loss_limit_pips: 60
+  daily_loss_limit_pips: 60   # realized pips only; no new entry (existing position keeps running)
   no_entry_hours_jst: [0, 0]  # SIM: entries allowed 00:00-07:00 JST too (2026-12-21); live default stays [0, 7]
   judgment_max_age_minutes: 90
   price_poll_seconds: 5

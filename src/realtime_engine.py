@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import signal
 import threading
 import time
@@ -51,6 +52,8 @@ SUPERVISOR_POLL_SEC = 900  # D1 fetch throttle (supervisor technicals)
 SUPERVISOR_CANDLES_FETCH = 260
 D1_CHART_CANDLES_SHOWN = 100  # daily candles shown on the dashboard
 AUTH_ERROR_BACKOFF_SEC = 60  # retry Saxo calls at most this often on 401
+# Event guard (F11): "次は米雇用統計…まで13日" -> days-until = 13.
+EVENT_DAYS_RE = re.compile(r"まで\s*(\d+)\s*日")
 
 
 def _is_auth_error(exc: BaseException) -> bool:
@@ -360,6 +363,15 @@ class SimTrader:
         self.signal_label = signal_label
         self.account_id = getattr(client, "account_id", None)
         self.block_reason = ""
+        # F11: machine event guard, set by RealtimeEngine each tick
+        # from criteria-state.json eventFlags ("" = no block).
+        self.event_block: str = ""
+        # F14: re-adopt interval for a vanished (unlisted) stop.
+        self.stop_repair_retry_sec = _env_float("STOP_REPAIR_RETRY_SEC", 600)
+        # F15: more than one open position on this instrument is out of
+        # management scope; warn once and block new entries.
+        self.multiple_positions = False
+        self._multi_pos_warned = False
         # Cumulative comparison stats, persisted in the state file.
         # Backfill for state files written before these fields existed.
         try:
@@ -402,6 +414,10 @@ class SimTrader:
         now = now or datetime.now(JST)
         if self.kill_path is not None and self.kill_path.exists():
             return "kill switch ON"
+        if self.event_block:
+            return self.event_block
+        if self.multiple_positions:
+            return "multiple positions on instrument"
         if not market_open:
             return "market closed"
         start, end = self._hours()
@@ -463,6 +479,22 @@ class SimTrader:
             return False
         return known.get("stop_checked_date") != now.date().isoformat()
 
+    def _stop_missing_repair_due(self, known: dict, now: datetime) -> bool:
+        """Re-adopt at most once per stop_repair_retry_sec while no stop
+        is listed (F14: the daily 07:15 check alone leaves a stop that
+        vanishes mid-day unprotected for up to ~24h). Requires
+        stop_missing_since, set by tick() for a stopless position."""
+        if not known:
+            return False
+        since = known.get("stop_missing_since")
+        if not since:
+            return False
+        try:
+            elapsed = now - datetime.fromisoformat(str(since))
+        except (TypeError, ValueError):
+            return False
+        return elapsed >= timedelta(seconds=self.stop_repair_retry_sec)
+
     @staticmethod
     def _same_position(old: dict, saxo_pos: dict) -> bool:
         """Same open position, allowing Saxo rollover entry drift.
@@ -492,7 +524,26 @@ class SimTrader:
                      if p["uic"] == uic]
         orders = [o for o in self.client.get_orders() if o["uic"] == uic]
         stops = [o for o in orders if o["order_type"] == "Stop"]
-        position = positions[0] if positions else None
+        # F15: only the first position is managed; prefer the known one
+        # so a second same-uic position listed before it cannot steal
+        # management (trailing / repair / daily loss math).
+        self.multiple_positions = len(positions) >= 2
+        if self.multiple_positions and not self._multi_pos_warned:
+            self._multi_pos_warned = True
+            self._event("multiple_positions_warning",
+                        count=len(positions))
+        elif not self.multiple_positions:
+            self._multi_pos_warned = False
+        known_pid = str((self.state.get("position") or {})
+                        .get("position_id") or "")
+        position = None
+        if known_pid:
+            position = next(
+                (p for p in positions
+                 if str(p.get("position_id") or p.get("deal_id") or "")
+                 == known_pid), None)
+        if position is None:
+            position = positions[0] if positions else None
         if not stops:
             return position, None
         if position is None and not self.state.get("pending_entry"):
@@ -674,15 +725,19 @@ class SimTrader:
         # Adopt whatever Saxo says is open (source of truth).
         if saxo_pos:
             known = self.state.get("position") or {}
-            # Re-adopt for a genuinely new position, or once per JST
-            # day after 07:15 when no stop is listed (the daily
-            # ~07:15 stop-drop repair check). Stops ARE listed by
-            # orders/me as OpenOrderType=Stop (2026-12-26); before
-            # that mapping fix they looked missing and repair placed
-            # a duplicate stop every day.
+            # Re-adopt for a genuinely new position, once per JST day
+            # after 07:15 when no stop is listed (the daily ~07:15
+            # stop-drop repair check), or at the stop_repair_retry_sec
+            # interval while no stop is listed (F14: a stop that
+            # vanishes mid-day must not wait until the next 07:15).
+            # Stops ARE listed by orders/me as OpenOrderType=Stop
+            # (2026-12-26); before that mapping fix they looked
+            # missing and repair placed a duplicate stop every day.
             if not self._same_position(known, saxo_pos) \
                     or (not stop_order
-                        and self._daily_stop_check_due(known, now)):
+                        and self._daily_stop_check_due(known, now)) \
+                    or (not stop_order
+                        and self._stop_missing_repair_due(known, now)):
                 self._adopt_position(saxo_pos, stop_order, price)
                 self._event("position_adopted",
                             direction=saxo_pos["direction"],
@@ -699,6 +754,18 @@ class SimTrader:
                 if saxo_pos.get("position_id"):
                     self.state["position"]["position_id"] = str(
                         saxo_pos["position_id"])
+            # F14: track how long the position has been without a
+            # LISTED stop (the local stop_order_id may be stale after a
+            # vanish) so the interval repair re-adopts; the key resets
+            # once a stop is listed again and _adopt_position rebuilds
+            # the dict, so a repaired-but-still-stopless position gets
+            # a fresh timer each adoption.
+            live = self.state.get("position")
+            if live:
+                if stop_order:
+                    live.pop("stop_missing_since", None)
+                elif "stop_missing_since" not in live:
+                    live["stop_missing_since"] = now.isoformat()
 
         position = self.state.get("position")
         block = ""
@@ -834,6 +901,10 @@ class SimTrader:
             "daily_realized_pips": self.daily()["realized_pips"],
             "cumulative_realized_pips":
                 float(self.state.get("cumulative_realized_pips") or 0.0),
+            # Approximation flags (F20): the authoritative trade record
+            # is the Saxo side; these engine-side pips are estimates.
+            "cumulative_realized_pips_approx": True,
+            "pips_source": "engine-approx",
             "closed_trades": int(self.state.get("closed_trades") or 0),
             "balance": (self._balance_cache or {}).get("balance"),
             "nav": (self._balance_cache or {}).get("nav"),
@@ -876,6 +947,18 @@ class RealtimeEngine:
         self.status_path = self.data_dir / "realtime-status.json"
         self.events_path = self.data_dir / "realtime-events.jsonl"
         self.kill_path = self.data_dir / "KILL"
+        # F10: append-only judgment history (1 line per judgment) so
+        # reasons/cautions/invalidation survive status overwrites.
+        self.judgment_history_path = self.data_dir / "judgment-history.jsonl"
+        self._history_last_updated_at: str | None = None
+        # F11: machine event guard. criteria-state.json resolution
+        # order: CRITERIA_STATE_FILE env, criteria-state.json next to
+        # JUDGMENT_FILE, else <data_dir>/criteria-state.json; missing
+        # everywhere -> no flags, no block.
+        self.criteria_state_path = self._resolve_criteria_state_path()
+        self._event_flags_cache: list[str] | None = None
+        self._event_flags_mtime: float | None = None
+        self.event_flags: list[str] = []
         # USD/JPY only (owner decision 2026-12-20): refuse anything else.
         self.instrument = os.getenv("INSTRUMENT") or os.getenv(
             "TRADE_INSTRUMENT", "USD_JPY")
@@ -1016,6 +1099,89 @@ class RealtimeEngine:
         tmp.write_text(json.dumps(self.status, ensure_ascii=False, indent=1))
         tmp.replace(self.status_path)
 
+    # -- judgment history (F10) + event guard (F11) ------------------------
+    def _append_judgment_history(self, judgment: Judgment | None) -> None:
+        """Append one line per judgment to judgment-history.jsonl.
+
+        Deduplicated by updated_at (the same judgment re-read on later
+        ticks must not append again). Any failure is swallowed (and
+        printed for debugging): history must never break the tick."""
+        if judgment is None or judgment.updated_at is None:
+            return
+        key = judgment.updated_at.isoformat()
+        if key == self._history_last_updated_at:
+            return
+        self._history_last_updated_at = key
+        record = {
+            "at": datetime.now(JST).isoformat(),
+            "judgment": judgment.judgment,
+            "confidence": judgment.confidence,
+            "headline": judgment.headline,
+            "reasons": judgment.reasons,
+            "cautions": judgment.cautions,
+            "invalidation": judgment.invalidation,
+            "updated_at": key,
+            "source": judgment.source,
+        }
+        try:
+            with self.judgment_history_path.open("a") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except Exception as exc:  # never break the tick on history I/O
+            print(f"judgment-history write failed: "
+                  f"{type(exc).__name__}: {exc}", flush=True)
+
+    def _resolve_criteria_state_path(self) -> Path | None:
+        """F11: criteria-state.json location (see __init__ for order)."""
+        env = os.getenv("CRITERIA_STATE_FILE", "")
+        if env:
+            return Path(env).expanduser()
+        judgment_file = os.getenv("JUDGMENT_FILE", "")
+        if judgment_file:
+            candidate = (Path(judgment_file).expanduser().parent
+                         / "criteria-state.json")
+            if candidate.exists():
+                return candidate
+        fallback = self.data_dir / "criteria-state.json"
+        return fallback if fallback.exists() else None
+
+    def _load_event_flags(self) -> list[str]:
+        """eventFlags from criteria-state.json, re-read only when the
+        mtime changes (same pattern as JudgmentFeed.poll). A missing
+        or unreadable file yields no flags: never break the tick."""
+        path = self.criteria_state_path
+        if path is None:
+            return []
+        try:
+            mtime = path.stat().st_mtime
+            if self._event_flags_cache is not None \
+                    and mtime == self._event_flags_mtime:
+                return self._event_flags_cache
+            payload = json.loads(path.read_text())
+            flags = [str(f) for f in (payload.get("eventFlags") or [])]
+        except Exception:  # swallow: guard must not break the tick
+            return []
+        self._event_flags_cache = flags
+        self._event_flags_mtime = mtime
+        return flags
+
+    def _update_event_guard(self) -> None:
+        """Set sim_hayachan.event_block from criteria-state.json.
+
+        Blocks new entries only on the event day / the day before
+        (days-until <= 1, or 当日/前日 in the flag text). Seasonal
+        flags (year-end, quarter-end — no days pattern) surface via
+        event_flags only and never block. Runs every tick, including
+        the clear-to-empty case."""
+        self.event_flags = self._load_event_flags()
+        block = ""
+        for flag in self.event_flags:
+            match = EVENT_DAYS_RE.search(flag)
+            if (match and int(match.group(1)) <= 1) \
+                    or "当日" in flag or "前日" in flag:
+                block = f"event guard: {flag}"
+                break
+        self.sim_hayachan.event_block = block
+
     # -- guards / trailing (delegated to SimTrader) ------------------------
     def _daily(self) -> dict:
         return self.sim_hayachan.daily()
@@ -1050,7 +1216,10 @@ class RealtimeEngine:
             "judgment_confidence": judgment.confidence,
             "headline": judgment.headline,
             "judgment_updated_at": judgment.updated_at.isoformat()
-            if judgment.updated_at else None})
+            if judgment.updated_at else None,
+            "judgment_reasons": judgment.reasons,
+            "judgment_cautions": judgment.cautions,
+            "judgment_invalidation": judgment.invalidation})
 
     def _chart_status(self, now: datetime) -> dict:
         """H1 chart + technicals, fetched at most once per chart_poll_sec
@@ -1138,6 +1307,8 @@ class RealtimeEngine:
             self._judgment = self.feed.poll()
             self._last_judgment_poll = time.time()
         judgment = self._judgment
+        self._append_judgment_history(judgment)
+        self._update_event_guard()
         quote, quote_stale = self._fetch_quote(now)
         price = quote.get("mid") or quote.get("bid")
         # A stale quote must not drive entries/trailing/paper fills.
@@ -1156,7 +1327,13 @@ class RealtimeEngine:
                   "headline": judgment.headline if judgment else "",
                   "judgment_updated_at":
                   judgment.updated_at.isoformat()
-                  if judgment and judgment.updated_at else None})
+                  if judgment and judgment.updated_at else None,
+                  "judgment_reasons":
+                  judgment.reasons if judgment else [],
+                  "judgment_cautions":
+                  judgment.cautions if judgment else [],
+                  "judgment_invalidation":
+                  judgment.invalidation if judgment else []})
         # Legacy AI strategy -> SIM account 2 (when configured).
         ai_block = ""
         if self.sim_ai is not None:
@@ -1196,6 +1373,7 @@ class RealtimeEngine:
                 "headline": judgment.headline if judgment else "",
                 "reasons": judgment.reasons if judgment else [],
                 "cautions": judgment.cautions if judgment else [],
+                "invalidation": judgment.invalidation if judgment else [],
                 "updated_at": judgment.updated_at.isoformat()
                 if judgment and judgment.updated_at else None,
                 "age_minutes": round(judgment.age_minutes(), 1)
@@ -1231,6 +1409,9 @@ class RealtimeEngine:
             "chart_d1": self._chart_d1_status(),
             "ai_technicals": compute_ai_technicals(chart),
             "kill_switch": self.kill_path.exists(),
+            "event_flags": self.event_flags,
+            "event_block": self.sim_hayachan.event_block,
+            "multiple_positions": self.sim_hayachan.multiple_positions,
             "daily_realized_pips": self._daily()["realized_pips"],
             "rules": {"quantity": self.quantity,
                       "stop_pips": self.stop_pips,
@@ -1322,8 +1503,17 @@ class RealtimeEngine:
         }
 
     # -- run loop + dashboard ----------------------------------------------
+    def _fetch_startup_account(self) -> tuple[dict, str]:
+        """Account info for run() startup; never raises (F27: a 401 at
+        startup must not kill the process — it used to crash before the
+        loop even started, leaving recovery to systemd restarts)."""
+        try:
+            return dict(self.client.get_account_info() or {}), ""
+        except Exception as exc:
+            return {}, f"{type(exc).__name__}: {exc}"[:300]
+
     def run(self, dashboard_port: int = 8765) -> None:
-        account = self.client.get_account_info()
+        account, account_error = self._fetch_startup_account()
         self.sim_hayachan.account_id = account.get("account_id")
         ai_account_id = None
         if self.sim_ai is not None:
@@ -1337,7 +1527,8 @@ class RealtimeEngine:
                     account_currency=account.get("currency"),
                     balance=account.get("balance"),
                     ai_sim_enabled=self.sim_ai is not None,
-                    ai_account_id=ai_account_id)
+                    ai_account_id=ai_account_id,
+                    account_error=account_error)
         server = self._start_dashboard(dashboard_port)
         backoff = self.price_poll_sec
         while not self._stop.is_set():

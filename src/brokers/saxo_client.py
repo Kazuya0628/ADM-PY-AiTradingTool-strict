@@ -320,7 +320,14 @@ class SaxoClient:
         return candles
 
     def get_positions(self) -> list[dict]:
-        data = self.call("GET", "/port/v1/positions/me").get("Data", [])
+        """Open positions, scoped to this account via AccountKey.
+
+        The filter keeps positions of other accounts inside the auth
+        scope out of reach (2026-12-26 review F15).
+        """
+        query = urllib.parse.urlencode({"AccountKey": self.account_key()})
+        data = self.call(
+            "GET", f"/port/v1/positions/me?{query}").get("Data", [])
         positions = []
         for item in data:
             base = item.get("PositionBase", {})
@@ -345,7 +352,14 @@ class SaxoClient:
         return self.get_positions()
 
     def get_orders(self) -> list[dict]:
-        data = self.call("GET", "/port/v1/orders/me").get("Data", [])
+        """Working orders, scoped to this account via AccountKey.
+
+        The filter keeps orders of other accounts inside the auth scope
+        out of reach (2026-12-26 review F15).
+        """
+        query = urllib.parse.urlencode({"AccountKey": self.account_key()})
+        data = self.call(
+            "GET", f"/port/v1/orders/me?{query}").get("Data", [])
         return [{
             "order_id": str(item.get("OrderId", "")),
             "direction": item.get("BuySell"),
@@ -442,9 +456,20 @@ class SaxoClient:
         if existing is None:
             raise SaxoError(f"order {deal_id} not found for update")
         order_type = "Stop" if stop_level is not None else "Limit"
+        # Amount is mandatory in the PATCH body; if the order listing
+        # omitted it, fall back to the open position size on the same
+        # Uic instead of raising TypeError (2026-12-26 review F26).
+        amount = existing.get("amount")
+        if amount is None:
+            for pos in self.get_positions():
+                if pos.get("uic") == existing.get("uic"):
+                    amount = pos.get("size")
+                    break
+        if amount is None:
+            raise SaxoError(f"order {deal_id} has no Amount to PATCH")
         body = {
             "AccountKey": self.account_key(),
-            "Amount": int(existing["amount"]),
+            "Amount": int(amount),
             "BuySell": existing["direction"],
             "OrderType": order_type,
             "OrderPrice": round(price, 3),
